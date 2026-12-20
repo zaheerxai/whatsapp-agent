@@ -7,6 +7,7 @@ import re
 import json
 import threading
 import logging
+import sys
 import traceback
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -16,6 +17,14 @@ from whatsapp_pairing import QRRotationCycle
 
 # 1. LOAD CONFIGURATION FIRST
 load_dotenv()
+
+# Render starts this file as __main__, while admin_commands and other modules
+# import it by its package name to access live session helpers. Register the
+# running module under that import name before those imports happen, otherwise
+# Python executes a second copy with fresh identity/session globals and starts
+# a second client + health server.
+if __name__ == "__main__":
+    sys.modules["whatsapp_agent"] = sys.modules[__name__]
 
 
 class _SuppressReminderPolling(logging.Filter):
