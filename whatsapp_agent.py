@@ -31,10 +31,20 @@ log = logging.getLogger("mojo")
 
 from openai import OpenAI, RateLimitError
 from neonize.client import NewClient
-from neonize.events import MessageEv, ConnectedEv
+from neonize.events import (
+    MessageEv,
+    ConnectedEv,
+    DisconnectedEv,
+    LoggedOutEv,
+    ConnectFailureEv,
+    StreamReplacedEv,
+    KeepAliveTimeoutEv,
+    KeepAliveRestoredEv,
+)
 from neonize.utils import build_jid
 from neonize.utils.enum import Presence
 import resilience
+import session_store
 from supabase import create_client, Client
 
 # Import this AFTER load_dotenv() so it can see the variables
@@ -120,20 +130,30 @@ supabase_key = os.getenv("SUPABASE_KEY")
 supabase: Client = create_client(supabase_url, supabase_key)
 
 
-# --- SESSION FILE + RENDER HEALTH (minimal) ---
+# --- SESSION FILE + RENDER HEALTH ---
 LOCAL_SESSION_FILE = "whatsapp_session.db"
 SESSION_BUCKET = "wa-sessions"
 SESSION_OBJECT = "whatsapp_session.db"
-# Change-detected uploads: default 30 min (was 5). Override with SESSION_UPLOAD_SEC.
-SESSION_UPLOAD_INTERVAL_SEC = int(os.environ.get("SESSION_UPLOAD_SEC", "1800"))
+SESSION_PREVIOUS_OBJECT = "whatsapp_session.db.previous"
+# Snapshot every 5 minutes; SQLite hashing prevents needless Storage uploads.
+SESSION_UPLOAD_INTERVAL_SEC = int(os.environ.get("SESSION_UPLOAD_SEC", "300"))
+ALLOW_NEW_WA_SESSION = (os.environ.get("ALLOW_NEW_WA_SESSION") or "0").strip().lower() in (
+    "1", "true", "yes", "on"
+)
 
-# Set once at startup by get_session_path(). True = laptop/dev → never upload/download
-# the shared Supabase session (avoids clobbering the production pair with a local QR).
+# Set once at startup by get_session_path(). True = laptop/dev → never touch the
+# shared production session bucket.
 IS_LOCAL_MODE = False
 
-# Last successful upload fingerprint (size + mtime). Avoids re-uploading unchanged DB.
+# Last verified snapshot fingerprint and diagnostics.
 _last_session_upload = {"size": None, "mtime": None}
+_session_backup_state = {"sha256": None, "uploaded_at": None, "last_error": None}
 _session_upload_lock = threading.Lock()
+_session_backup_worker_lock = threading.Lock()
+_session_backup_worker_active = False
+_session_connected_once = False
+_session_invalidated = False
+_session_restore_source = "not_attempted"
 
 
 def _is_cloud_host() -> bool:
@@ -160,11 +180,10 @@ def _is_cloud_host() -> bool:
     return False
 
 
-# WhatsApp auto-logs out linked devices after ~30 days of *device* inactivity
-# (official FAQ). WebSocket keep-alives from whatsmeow keep the socket up but do
-# NOT refresh the "Last active" timestamp shown on the primary phone. Periodic
-# Presence.AVAILABLE is the reliable, low-cost signal that resets that clock.
-# Default every 6h → well under the 30-day window even with multi-day outages.
+# WhatsApp may unlink companion devices after extended inactivity. WebSocket and
+# Presence.AVAILABLE keepalives are best-effort signals; WhatsApp does not document
+# them as a guarantee against server-side unlinking. Keep the cadence conservative,
+# and rely on verified session backups + LoggedOutEv alerts for recovery.
 # Override with PRESENCE_KEEPALIVE_HOURS (float hours, min 0.5). Set 0 to disable.
 PRESENCE_KEEPALIVE_HOURS = float(os.environ.get("PRESENCE_KEEPALIVE_HOURS", "6"))
 _presence_keepalive_started = False
@@ -182,125 +201,176 @@ def _session_file_stat():
 
 
 def _download_session_from_bucket():
-    """Download session DB from Supabase Storage if it exists.
-    Only called at boot before the client is running — never while connected."""
-    try:
-        data = supabase.storage.from_(SESSION_BUCKET).download(SESSION_OBJECT)
-        with open(LOCAL_SESSION_FILE, "wb") as f:
-            f.write(data)
-        print(f"[SESSION] Downloaded session from bucket '{SESSION_BUCKET}/{SESSION_OBJECT}'")
-        return True
-    except Exception as e:
-        print(f"[SESSION] No existing session in bucket (or download failed): {e}")
-        return False
+    """Restore a valid linked-device session; never silently start a fresh cloud pairing."""
+    global _session_restore_source
+    result = session_store.restore_session_from_storage(
+        supabase.storage,
+        SESSION_BUCKET,
+        LOCAL_SESSION_FILE,
+        primary_object=SESSION_OBJECT,
+        previous_object=SESSION_PREVIOUS_OBJECT,
+        allow_new_session=ALLOW_NEW_WA_SESSION,
+    )
+    _session_restore_source = result.get("source") or (
+        "new_pairing_allowed" if result.get("allow_new_session") else "none"
+    )
+    if result.get("restored"):
+        print(
+            f"[SESSION] Restored verified linked-device DB from "
+            f"'{SESSION_BUCKET}/{result['source']}' ({result.get('bytes')} bytes, "
+            f"{result.get('devices')} device record(s))"
+        )
+    else:
+        print(
+            "[SESSION] No valid remote session found; ALLOW_NEW_WA_SESSION is explicitly enabled. "
+            "A fresh QR pairing may be created."
+        )
+    return bool(result.get("restored"))
 
 
 def _upload_session_to_bucket(force: bool = False) -> dict:
-    """
-    Upload local session file to Supabase Storage (upsert).
-
-    Change detection: skip when size + mtime match the last successful upload
-    unless force=True (used by /uploadsession and graceful shutdown).
-
-    NEVER runs in local testing mode.
-    Returns a small status dict for callers / admin commands.
-    """
+    """Create a consistent SQLite snapshot and verify the Supabase object after upload."""
     if IS_LOCAL_MODE:
         return {"ok": False, "skipped": True, "reason": "local_mode"}
-    if not os.path.exists(LOCAL_SESSION_FILE):
-        return {"ok": False, "skipped": True, "reason": "no_local_file"}
+    if _session_invalidated:
+        return {"ok": False, "skipped": True, "reason": "whatsapp_logged_out"}
+    if not _session_connected_once:
+        return {"ok": False, "skipped": True, "reason": "not_connected_yet"}
+    if not force:
+        try:
+            if not client.is_connected:
+                return {"ok": False, "skipped": True, "reason": "client_disconnected"}
+        except Exception:
+            return {"ok": False, "skipped": True, "reason": "connection_state_unavailable"}
 
     stat = _session_file_stat()
     if not stat:
-        return {"ok": False, "skipped": True, "reason": "stat_failed"}
+        return {"ok": False, "skipped": True, "reason": "no_local_file"}
 
     size, mtime = stat
     with _session_upload_lock:
-        if (
-            not force
-            and _last_session_upload["size"] == size
-            and _last_session_upload["mtime"] == mtime
-        ):
-            print(f"[SESSION] Unchanged ({size} bytes) — skip upload")
+        try:
+            result = session_store.backup_session_to_storage(
+                supabase.storage,
+                SESSION_BUCKET,
+                LOCAL_SESSION_FILE,
+                primary_object=SESSION_OBJECT,
+                previous_object=SESSION_PREVIOUS_OBJECT,
+                known_sha256=_session_backup_state.get("sha256"),
+                force=force,
+            )
+            _last_session_upload["size"] = result.get("bytes", size)
+            _last_session_upload["mtime"] = mtime
+            if not result.get("skipped"):
+                _session_backup_state["sha256"] = result.get("sha256")
+                _session_backup_state["uploaded_at"] = result.get("uploaded_at")
+                _session_backup_state["last_error"] = None
+                print(
+                    f"[SESSION] Verified Supabase snapshot ({result.get('bytes')} bytes, "
+                    f"devices={result.get('devices')}, previous_rotated={result.get('rotated_previous')})"
+                )
+            else:
+                print(
+                    f"[SESSION] Snapshot unchanged ({result.get('bytes')} bytes, "
+                    f"sha256={str(result.get('sha256') or '')[:12]}); remote upload skipped"
+                )
+            return {**result, "forced": force}
+        except Exception as e:
+            _session_backup_state["last_error"] = type(e).__name__
+            log.exception("[SESSION] Verified backup failed")
+            try:
+                resilience.notify_owner(
+                    "⚠️ Mojo could not verify its WhatsApp session backup in Supabase. "
+                    "The last-known-good object was preserved; check /sessionstatus and Render logs.",
+                    key="wa-session-backup-failed",
+                    cooldown_s=3600,
+                )
+            except Exception:
+                pass
             return {
-                "ok": True,
-                "skipped": True,
-                "reason": "unchanged",
+                "ok": False,
+                "skipped": False,
+                "error_type": type(e).__name__,
                 "bytes": size,
             }
 
+
+def _queue_session_backup(reason: str = "connected"):
+    """Run the first/after-reconnect snapshot off the Neonize event thread."""
+    global _session_backup_worker_active
+    if IS_LOCAL_MODE or _session_invalidated:
+        return False
+    with _session_backup_worker_lock:
+        if _session_backup_worker_active:
+            return False
+        _session_backup_worker_active = True
+
+    def worker():
+        global _session_backup_worker_active
         try:
-            with open(LOCAL_SESSION_FILE, "rb") as f:
-                supabase.storage.from_(SESSION_BUCKET).upload(
-                    path=SESSION_OBJECT,
-                    file=f,
-                    file_options={
-                        "content-type": "application/octet-stream",
-                        "upsert": "true",
-                    },
-                )
-            _last_session_upload["size"] = size
-            _last_session_upload["mtime"] = mtime
-            print(
-                f"[SESSION] Uploaded session to bucket "
-                f"'{SESSION_BUCKET}/{SESSION_OBJECT}' ({size} bytes"
-                f"{', forced' if force else ''})"
-            )
-            return {"ok": True, "skipped": False, "bytes": size, "forced": force}
-        except Exception as e:
-            print(f"[SESSION] Upload failed: {e}")
-            return {"ok": False, "skipped": False, "error": str(e), "bytes": size}
+            time.sleep(2)  # let the login/device row finish committing before snapshotting
+            if _session_invalidated:
+                return
+            result = _upload_session_to_bucket(force=True)
+            if result.get("ok"):
+                log.info("SESSION_BACKUP connected-trigger reason=%s skipped=%s", reason, result.get("skipped"))
+        except Exception:
+            log.exception("[SESSION] Connected-trigger backup worker failed")
+        finally:
+            with _session_backup_worker_lock:
+                _session_backup_worker_active = False
+
+    threading.Thread(target=worker, name="session-backup-on-connect", daemon=True).start()
+    return True
 
 
 def get_session_path():
     """
     Resolve the session DB path and set IS_LOCAL_MODE.
 
-    Cloud (Render / FORCE_CLOUD_SESSION):
-      - Always allow upload/download.
-      - If no local file yet, pull from Supabase Storage.
-      - If file already exists (in-place restart), reuse it — do NOT flip to local.
+    Cloud: require a valid linked-device SQLite record from local storage or one of
+    the Supabase current/previous snapshots. If neither can be verified, fail closed
+    unless ALLOW_NEW_WA_SESSION=1 explicitly authorizes a fresh QR pairing.
 
-    Local (laptop / LOCAL_MODE=1 / no cloud env):
-      - If a session file is already in cwd, use it and never touch the shared bucket
-        (protects the production pair from a dev QR).
-      - If no file, still create a fresh local path (QR scan) without uploading.
+    Local development deliberately remains isolated from the shared Supabase bucket.
     """
-    global IS_LOCAL_MODE
+    global IS_LOCAL_MODE, _session_restore_source
 
     if _is_cloud_host():
         IS_LOCAL_MODE = False
         if os.path.exists(LOCAL_SESSION_FILE):
+            validation = session_store.inspect_session_database(LOCAL_SESSION_FILE)
+            if validation["ok"]:
+                _session_restore_source = "local_existing"
+                print(
+                    f"[SESSION] Cloud host + valid local DB ({validation['bytes']} bytes, "
+                    f"{validation['devices']} device record(s)); uploads ENABLED"
+                )
+                return LOCAL_SESSION_FILE
             print(
-                "[SESSION] Cloud host + existing session file → "
-                "reuse local DB, uploads ENABLED"
+                f"[SESSION] Local cloud DB is not a valid linked-device session "
+                f"({validation['reason']}); trying Supabase snapshots..."
             )
         else:
-            print(
-                "[SESSION] Cloud host, no local session → "
-                "downloading from bucket if present..."
-            )
-            _download_session_from_bucket()
+            print("[SESSION] Cloud host has no local DB; restoring a verified Supabase snapshot...")
+        _download_session_from_bucket()
         return LOCAL_SESSION_FILE
 
-    # Laptop / explicit local
+    # Laptop / explicit local: never read or write the shared production bucket.
     IS_LOCAL_MODE = True
     if os.path.exists(LOCAL_SESSION_FILE):
-        print(
-            "[SESSION] Local host + session file → local mode "
-            "(uploads DISABLED — will not touch production bucket)"
-        )
+        print("[SESSION] Local host + session file → local mode (Supabase uploads DISABLED)")
     else:
-        print(
-            "[SESSION] Local host, no session file → local mode "
-            "(fresh QR; uploads DISABLED)"
-        )
+        print("[SESSION] Local host, no session file → local mode (fresh QR; uploads DISABLED)")
     return LOCAL_SESSION_FILE
 
 
 def get_session_upload_status() -> dict:
-    """Status for /sessionstatus admin command."""
+    """Status for /sessionstatus and owner diagnostics; never includes session contents."""
     stat = _session_file_stat()
+    validation = session_store.inspect_session_database(LOCAL_SESSION_FILE) if stat else {
+        "ok": False, "reason": "missing_file", "bytes": 0, "devices": 0
+    }
     return {
         "local_mode": IS_LOCAL_MODE,
         "cloud_host": _is_cloud_host(),
@@ -308,10 +378,20 @@ def get_session_upload_status() -> dict:
         "exists": stat is not None,
         "bytes": stat[0] if stat else 0,
         "mtime": stat[1] if stat else None,
+        "session_database_valid": validation.get("ok", False),
+        "session_database_reason": validation.get("reason"),
+        "linked_device_records": validation.get("devices", 0),
         "last_upload_bytes": _last_session_upload["size"],
         "last_upload_mtime": _last_session_upload["mtime"],
+        "last_upload_sha256": _session_backup_state.get("sha256"),
+        "last_upload_at": _session_backup_state.get("uploaded_at"),
+        "last_upload_error": _session_backup_state.get("last_error"),
+        "connected_once": _session_connected_once,
+        "whatsapp_logged_out": _session_invalidated,
+        "restore_source": _session_restore_source,
+        "allow_new_session": ALLOW_NEW_WA_SESSION,
         "interval_sec": SESSION_UPLOAD_INTERVAL_SEC,
-        "bucket": f"{SESSION_BUCKET}/{SESSION_OBJECT}",
+        "bucket": f"{SESSION_BUCKET}/{SESSION_OBJECT} (+ {SESSION_PREVIOUS_OBJECT})",
     }
 
 def _resolve_git_sha() -> str:
@@ -432,11 +512,8 @@ def start_health_server():
 
 def start_session_uploader(interval_seconds=None):
     """
-    Periodically upload the session file only when it has changed
-    (size + mtime fingerprint). Skips entirely in local mode.
-
-    Default interval: SESSION_UPLOAD_INTERVAL_SEC (env SESSION_UPLOAD_SEC, default 1800 = 30 min).
-    Also registers SIGTERM/SIGINT handlers so Render deploys get a final forced upload.
+    Periodically snapshot the linked-device SQLite DB while WhatsApp is connected.
+    The snapshot path uses SQLite's online backup API and verifies Supabase readback.
     """
     if interval_seconds is None:
         interval_seconds = SESSION_UPLOAD_INTERVAL_SEC
@@ -449,15 +526,22 @@ def start_session_uploader(interval_seconds=None):
         while True:
             time.sleep(max(60, int(interval_seconds)))
             try:
+                if _session_invalidated:
+                    log.warning("[SESSION] Periodic backup paused after WhatsApp LoggedOutEv")
+                    continue
+                if not _session_connected_once:
+                    continue
+                if not getattr(client, "is_connected", False):
+                    continue
                 _upload_session_to_bucket(force=False)
             except Exception as e:
-                print(f"[SESSION] uploader loop error: {e}")
+                log.exception("[SESSION] uploader loop error: %s", e)
 
     t = threading.Thread(target=loop, name="session-uploader", daemon=True)
     t.start()
     print(
-        f"[SESSION] Background uploader started "
-        f"(every {interval_seconds}s, change-detected only)"
+        f"[SESSION] Background verified SQLite backup started "
+        f"(every {interval_seconds}s; connected-only; previous snapshot retained)"
     )
     _install_session_shutdown_hooks()
 
@@ -520,9 +604,9 @@ def start_self_ping(interval_seconds=600):
 
 
 def _send_presence_available(reason: str = "keepalive") -> bool:
-    """Broadcast Presence.AVAILABLE so WhatsApp refreshes linked-device last-active.
+    """Best-effort Presence.AVAILABLE signal; not a guarantee against device expiry.
 
-    Returns True on success. Safe to call when disconnected — fails quietly.
+    Returns True when Neonize accepts the send. Safe to call when disconnected.
     """
     global _last_presence_sent_at
     try:
@@ -538,12 +622,10 @@ def _send_presence_available(reason: str = "keepalive") -> bool:
 
 
 def start_presence_keepalive(hours: float | None = None):
-    """Background loop: send Presence.AVAILABLE every N hours.
+    """Background best-effort activity signal; it cannot guarantee session retention.
 
-    WhatsApp disconnects linked devices after ~30 days of device inactivity.
-    Socket keep-alives alone do not update the primary-phone 'Last active'
-    stamp. Presence.AVAILABLE does. Interval default 6h is conservative and
-    far below the 30-day limit; 0 disables the loop.
+    Socket and presence traffic may reduce inactivity, but only WhatsApp controls
+    whether a linked device remains authorized. Interval default 6h; 0 disables.
     """
     global _presence_keepalive_started
     if hours is None:
@@ -2923,21 +3005,108 @@ def _should_skip_duplicate(message) -> bool:
     return False
 
 
+def _event_detail(event) -> str:
+    """Return a short, low-risk event hint; never dump the full protobuf or JID."""
+    parts = []
+    for name in ("Code", "code", "Status", "status", "Reason", "reason", "Message", "message"):
+        try:
+            value = getattr(event, name, None)
+        except Exception:
+            value = None
+        if value is not None and str(value).strip():
+            parts.append(f"{name}={str(value).strip()[:100]}")
+        if len(parts) >= 3:
+            break
+    return "; ".join(parts) if parts else "no additional event detail"
+
+
+def _session_owner_alert(text: str, key: str, cooldown_s: int = 900):
+    try:
+        resilience.notify_owner(text, key=key, cooldown_s=cooldown_s)
+    except Exception as exc:
+        log.warning("Could not queue owner alert %s: %s", key, type(exc).__name__)
+
+
 @client.event(ConnectedEv)
 def on_connected(client: NewClient, event: ConnectedEv):
-    """On every successful connect (including reconnects): mark device active + start keepalive.
-
-    WhatsApp's 30-day linked-device inactivity timer is driven by last activity on
-    the companion device, not by socket keep-alives. Presence.AVAILABLE is the
-    lightest signal that reliably refreshes that stamp on the primary phone.
-    """
+    """On each successful login/reconnect, mark the session usable and back it up."""
+    global _session_connected_once, _session_invalidated
     try:
-        log.info("ConnectedEv — sending presence + ensuring keepalive")
-        print("[PRESENCE] ConnectedEv — marking device active")
+        _session_connected_once = True
+        _session_invalidated = False
+        log.info("ConnectedEv — WhatsApp connected; starting presence and verified session backup")
+        print("[WHATSAPP] Connected — scheduling immediate verified session backup")
         _send_presence_available("connect")
         start_presence_keepalive()
+        _queue_session_backup(reason="ConnectedEv")
     except Exception as e:
-        log.warning("ConnectedEv presence setup failed: %s", e)
+        log.warning("ConnectedEv follow-up failed: %s", e)
+
+
+@client.event(DisconnectedEv)
+def on_disconnected(client: NewClient, event: DisconnectedEv):
+    detail = _event_detail(event)
+    log.warning("WhatsApp DisconnectedEv: %s", detail)
+    if not _session_invalidated:
+        _session_owner_alert(
+            "⚠️ Mojo's WhatsApp connection dropped. Neonize may reconnect automatically; "
+            "session backups are paused until ConnectedEv confirms the connection again. "
+            f"Detail: {detail}",
+            key="wa-disconnected",
+            cooldown_s=900,
+        )
+
+
+@client.event(LoggedOutEv)
+def on_logged_out(client: NewClient, event: LoggedOutEv):
+    """A real WhatsApp unlink is not a transport blip: freeze uploads to protect backups."""
+    global _session_invalidated
+    _session_invalidated = True
+    detail = _event_detail(event)
+    log.critical("WhatsApp LoggedOutEv — session backup frozen; detail=%s", detail)
+    _session_owner_alert(
+        "🚨 WhatsApp has explicitly logged Mojo's linked device out. "
+        "I have paused session uploads so this logged-out state cannot overwrite the "
+        "last-known-good Supabase snapshot. Re-linking the device may require scanning "
+        "a fresh QR code. Check Render logs and sessionstatus before pairing again. "
+        f"Detail: {detail}",
+        key="wa-logged-out",
+        cooldown_s=3600,
+    )
+
+
+@client.event(ConnectFailureEv)
+def on_connect_failure(client: NewClient, event: ConnectFailureEv):
+    detail = _event_detail(event)
+    log.error("WhatsApp ConnectFailureEv: %s", detail)
+    _session_owner_alert(
+        f"⚠️ Mojo could not establish its WhatsApp connection. The saved session has not been overwritten. Detail: {detail}",
+        key="wa-connect-failure",
+        cooldown_s=900,
+    )
+
+
+@client.event(StreamReplacedEv)
+def on_stream_replaced(client: NewClient, event: StreamReplacedEv):
+    detail = _event_detail(event)
+    log.error("WhatsApp StreamReplacedEv: %s", detail)
+    _session_owner_alert(
+        "⚠️ WhatsApp replaced Mojo's active connection. This can happen when the same "
+        "linked session is started elsewhere or the stream is superseded. Check Linked Devices "
+        f"and ensure only the intended production instance is using this session. Detail: {detail}",
+        key="wa-stream-replaced",
+        cooldown_s=1800,
+    )
+
+
+@client.event(KeepAliveTimeoutEv)
+def on_keepalive_timeout(client: NewClient, event: KeepAliveTimeoutEv):
+    log.warning("WhatsApp KeepAliveTimeoutEv: %s", _event_detail(event))
+
+
+@client.event(KeepAliveRestoredEv)
+def on_keepalive_restored(client: NewClient, event: KeepAliveRestoredEv):
+    log.info("WhatsApp KeepAliveRestoredEv: %s", _event_detail(event))
 
 
 def _owner_notify(text: str) -> None:
