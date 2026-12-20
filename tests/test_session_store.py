@@ -60,6 +60,13 @@ class FakeStorage:
         return self.bucket
 
 
+class StorageError(Exception):
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
 class SessionStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -74,6 +81,16 @@ class SessionStoreTests(unittest.TestCase):
 
     def bytes_of(self, path: Path) -> bytes:
         return path.read_bytes()
+
+    def test_supabase_missing_object_phrasing_is_classified_as_not_found(self):
+        self.assertTrue(S._is_not_found(StorageError("Object not found", 400)))
+        self.assertTrue(S._is_not_found(StorageError("The resource was not found", 400)))
+        self.assertTrue(S._is_not_found(StorageError("not_found", 404)))
+
+    def test_supabase_missing_bucket_and_auth_errors_are_not_not_found_objects(self):
+        self.assertFalse(S._is_not_found(StorageError("Bucket not found", 404)))
+        self.assertFalse(S._is_not_found(StorageError("Invalid JWT", 401)))
+        self.assertFalse(S._is_not_found(StorageError("Permission denied", 403)))
 
     def test_inspection_requires_a_real_linked_device(self):
         empty = self.root / "empty.db"

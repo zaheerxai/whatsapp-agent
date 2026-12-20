@@ -146,6 +146,17 @@ def create_consistent_snapshot(
 
 
 def _is_not_found(exc: BaseException) -> bool:
+    message = str(
+        getattr(exc, "message", None) or getattr(exc, "error", None) or exc
+    ).strip().lower()
+
+    # A missing bucket is a configuration/permission problem, not a missing object.
+    # Never turn it into permission to start a new QR session.
+    if "bucket" in message and any(
+        marker in message for marker in ("not found", "does not exist", "no such")
+    ):
+        return False
+
     for candidate in (
         getattr(exc, "status_code", None),
         getattr(exc, "status", None),
@@ -156,8 +167,20 @@ def _is_not_found(exc: BaseException) -> bool:
                 return True
         except (TypeError, ValueError):
             pass
-    message = str(exc).lower()
-    return "404" in message or "object not found" in message or "resource not found" in message
+
+    # Supabase Storage versions have returned both "Object not found" and
+    # "The resource was not found" for an absent object, sometimes with HTTP 400.
+    return any(
+        marker in message
+        for marker in (
+            "404",
+            "not found",
+            "not_found",
+            "does not exist",
+            "no such object",
+            "no object",
+        )
+    )
 
 
 def _download_optional(bucket_api: Any, object_name: str) -> bytes | None:
