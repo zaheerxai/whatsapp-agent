@@ -140,8 +140,21 @@ SESSION_UPLOAD_INTERVAL_SEC = int(os.environ.get("SESSION_UPLOAD_SEC", "300"))
 ALLOW_NEW_WA_SESSION = (os.environ.get("ALLOW_NEW_WA_SESSION") or "0").strip().lower() in (
     "1", "true", "yes", "on"
 )
+# One-time, short-lived browser pairing access. Never put this value in a URL or logs.
+WA_PAIRING_TOKEN = (os.environ.get("WA_PAIRING_TOKEN") or "").strip()
+try:
+    WA_PAIRING_TOKEN_TTL_SECONDS = max(
+        300, min(int(os.environ.get("WA_PAIRING_TOKEN_TTL_SECONDS", "3600")), 7200)
+    )
+except (TypeError, ValueError):
+    WA_PAIRING_TOKEN_TTL_SECONDS = 3600
+_PAIRING_TOKEN_STARTED_AT = time.time()
+_pairing_access_revoked = False
+_pairing_last_request_at = 0.0
+_pairing_lock = threading.Lock()
+
 # Explicitly quarantine a still-readable but server-revoked session and request a
-# fresh QR pairing. Leave this OFF normally; turn it off after the new pair is backed up.
+# fresh QR/pair-code pairing. Leave this OFF normally; turn it off after the new pair is backed up.
 FORCE_NEW_WA_SESSION = (os.environ.get("FORCE_NEW_WA_SESSION") or "0").strip().lower() in (
     "1", "true", "yes", "on"
 )
@@ -454,7 +467,7 @@ def start_health_server():
     GET /health returns plain text including git SHA so deploy checks can
     verify the running commit (not just HTTP 200).
     """
-    from http.server import HTTPServer, BaseHTTPRequestHandler
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     import os
 
     global _GIT_SHA
@@ -497,12 +510,167 @@ def start_health_server():
             self.end_headers()
             self.wfile.write(data)
 
+        def _send_json(self, status, payload):
+            import json as _json
+            data = _json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store, max-age=0")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _pair_page(self):
+            page = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Link Mojo to WhatsApp</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#0b1020;color:#edf2ff}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:22px}
+main{width:min(100%,480px);background:#151d32;border:1px solid #2c3854;border-radius:20px;padding:26px;box-shadow:0 18px 60px #0006}
+h1{font-size:25px;margin:0 0 10px}p{color:#b9c5dc;line-height:1.55}
+label{display:block;margin:18px 0 8px;font-weight:650}
+input{width:100%;padding:14px;border-radius:10px;border:1px solid #435273;background:#0c1427;color:#fff;font-size:16px}
+button{border:0;border-radius:10px;padding:13px 16px;background:#29b56f;color:#061b11;font-weight:750;font-size:15px;cursor:pointer;margin-top:14px;width:100%}
+button:disabled{opacity:.55;cursor:wait}.code{font-size:34px;letter-spacing:7px;text-align:center;font-weight:800;background:#0b1425;border:1px dashed #6f85ad;border-radius:12px;padding:18px;margin:18px 0;color:#fff}
+.note{font-size:13px}.error{color:#ffb6b6}.success{color:#9df0bd}
+</style>
+</head>
+<body><main>
+<h1>Link Mojo to WhatsApp</h1>
+<p>This page generates a temporary phone-number linking code for the WhatsApp number configured as Mojo's owner.</p>
+<form id="pairForm">
+<label for="token">Temporary pairing access token</label>
+<input id="token" type="password" autocomplete="off" required placeholder="Paste the access token from ChatGPT">
+<button id="generate" type="submit">Generate WhatsApp pairing code</button>
+</form>
+<div id="result" hidden>
+<div class="code" id="pairCode"></div>
+<button id="copy" type="button">Copy pairing code</button>
+<p class="success">Now open WhatsApp on this phone:</p>
+<p>Settings → Linked devices → Link a device → <b>Link with phone number instead</b>. Enter the code above.</p>
+</div>
+<p id="message" class="note" role="status">The access token is sent only in the HTTPS request body. It is not added to this page's URL.</p>
+</main>
+<script>
+const form=document.getElementById('pairForm');
+const button=document.getElementById('generate');
+const message=document.getElementById('message');
+form.addEventListener('submit',async(e)=>{
+ e.preventDefault();button.disabled=true;button.textContent='Requesting code…';message.textContent='';
+ document.getElementById('result').hidden=true;
+ try{
+  const response=await fetch('/pair/code',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({token:document.getElementById('token').value})});
+  const data=await response.json();
+  if(!response.ok)throw new Error(data.error||'Pairing code could not be generated.');
+  document.getElementById('pairCode').textContent=data.code;
+  document.getElementById('result').hidden=false;
+  message.textContent=data.message||'Use the code promptly. Request another if WhatsApp says it expired.';
+  message.className='note success';
+ }catch(err){message.textContent=err.message;message.className='note error';}
+ finally{button.disabled=false;button.textContent='Generate WhatsApp pairing code';}
+});
+document.getElementById('copy').addEventListener('click',async()=>{
+ const code=document.getElementById('pairCode').textContent;
+ try{await navigator.clipboard.writeText(code);document.getElementById('copy').textContent='Copied';}
+ catch(e){document.getElementById('copy').textContent='Select and copy the code above';}
+});
+</script>
+</body></html>"""
+            data = page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store, max-age=0")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _pair_code(self):
+            import hmac
+            import json as _json
+            import re as _re
+
+            global _pairing_last_request_at
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > 2048:
+                    self._send_json(400, {"ok": False, "error": "Invalid request."})
+                    return
+                payload = _json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid request."})
+                return
+
+            supplied = str(payload.get("token") or "")
+            if (
+                not WA_PAIRING_TOKEN
+                or _pairing_access_revoked
+                or time.time() - _PAIRING_TOKEN_STARTED_AT > WA_PAIRING_TOKEN_TTL_SECONDS
+                or not hmac.compare_digest(supplied, WA_PAIRING_TOKEN)
+            ):
+                self._send_json(404, {"ok": False, "error": "Pairing access is invalid or expired."})
+                return
+
+            if not FORCE_NEW_WA_SESSION or _session_connected_once:
+                self._send_json(409, {"ok": False, "error": "Mojo is already paired or pairing is not enabled."})
+                return
+
+            active_client = globals().get("client")
+            if active_client is None or not getattr(active_client, "is_connected", False):
+                self._send_json(503, {"ok": False, "error": "WhatsApp is still connecting. Try again in a moment."})
+                return
+
+            owner = (os.environ.get("OWNER_SENDER_ID") or "").strip()
+            phone = _re.sub(r"\D", "", owner)
+            if not 7 <= len(phone) <= 15:
+                self._send_json(503, {"ok": False, "error": "The configured owner number is not usable for phone pairing."})
+                return
+
+            with _pairing_lock:
+                now = time.time()
+                if now - _pairing_last_request_at < 15:
+                    self._send_json(429, {"ok": False, "error": "Wait 15 seconds before requesting another code."})
+                    return
+                _pairing_last_request_at = now
+                try:
+                    code = active_client.PairPhone(phone, show_push_notification=True)
+                except Exception as exc:
+                    log.warning("Phone-number pairing code request failed: %s", type(exc).__name__)
+                    self._send_json(503, {"ok": False, "error": "WhatsApp could not issue a pairing code yet. Retry shortly."})
+                    return
+
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "code": str(code),
+                    "message": "Enter this code in WhatsApp now. The code is temporary; request a new one if it expires.",
+                },
+            )
+
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path in ("/", "/health", "/healthz"):
                 self._send_ok()
             elif path in ("/diag", "/diag/restart"):
                 self._diag(path)
+            elif path == "/pair":
+                self._pair_page()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0]
+            if path == "/pair/code":
+                self._pair_code()
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -524,7 +692,7 @@ def start_health_server():
             return  # silence access logs
 
     def run():
-        server = HTTPServer(("0.0.0.0", port), HealthHandler)
+        server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
         print(
             f"[HEALTH] Listening on 0.0.0.0:{port}  "
             f"(GET/HEAD / /health /healthz) sha={_GIT_SHA}"
@@ -3054,8 +3222,9 @@ def _session_owner_alert(text: str, key: str, cooldown_s: int = 900):
 @client.event(ConnectedEv)
 def on_connected(client: NewClient, event: ConnectedEv):
     """On each successful login/reconnect, mark the session usable and back it up."""
-    global _session_connected_once, _session_invalidated
+    global _session_connected_once, _session_invalidated, _pairing_access_revoked
     try:
+        _pairing_access_revoked = True
         _session_connected_once = True
         _session_invalidated = False
         log.info("ConnectedEv — WhatsApp connected; starting presence and verified session backup")

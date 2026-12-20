@@ -1,5 +1,5 @@
 openai
-neonize==0.4.3.post0
+neonize==0.12.4
 python-dotenv
 supabase
 tzdata
