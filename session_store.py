@@ -145,6 +145,39 @@ def create_consistent_snapshot(
                 pass
 
 
+def session_matches_phone_number(
+    path: str | os.PathLike[str], expected_phone_number: str
+) -> bool:
+    """Return True only when the SQLite device JID belongs to the expected PN."""
+    expected = "".join(ch for ch in str(expected_phone_number or "") if ch.isdigit())
+    if expected.startswith("00"):
+        expected = expected[2:]
+    if not 7 <= len(expected) <= 15:
+        return False
+
+    db_path = Path(path)
+    if not db_path.is_file():
+        return False
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=10)
+        try:
+            rows = conn.execute(
+                "SELECT jid FROM whatsmeow_device "
+                "WHERE jid IS NOT NULL AND TRIM(jid) <> ''"
+            ).fetchall()
+        finally:
+            conn.close()
+        for (jid,) in rows:
+            user = str(jid or "").split("@", 1)[0].split(":", 1)[0]
+            digits = "".join(ch for ch in user if ch.isdigit())
+            if digits == expected:
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def _is_not_found(exc: BaseException) -> bool:
     message = str(
         getattr(exc, "message", None) or getattr(exc, "error", None) or exc
@@ -284,6 +317,7 @@ def restore_session_from_storage(
     primary_object: str = "whatsapp_session.db",
     previous_object: str = "whatsapp_session.db.previous",
     allow_new_session: bool = False,
+    expected_phone_number: str | None = None,
 ) -> dict[str, Any]:
     """Restore the newest valid linked-device snapshot; fail closed by default."""
     target = Path(target_path)
@@ -309,6 +343,11 @@ def restore_session_from_storage(
             validation = inspect_session_database(temp_path)
             if not validation["ok"]:
                 errors.append(f"{object_name}:{validation['reason']}")
+                continue
+            if expected_phone_number and not session_matches_phone_number(
+                temp_path, expected_phone_number
+            ):
+                errors.append(f"{object_name}:account_identity_mismatch")
                 continue
 
             installed = _install_valid_snapshot(temp_path, target)

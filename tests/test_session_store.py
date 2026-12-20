@@ -92,6 +92,33 @@ class SessionStoreTests(unittest.TestCase):
         self.assertFalse(S._is_not_found(StorageError("Invalid JWT", 401)))
         self.assertFalse(S._is_not_found(StorageError("Permission denied", 403)))
 
+    def test_session_identity_matches_only_the_expected_phone_number(self):
+        matching = self.db("matching.db", "923035898936:12@s.whatsapp.net")
+        other = self.db("other.db", "923161545875:3@s.whatsapp.net")
+
+        self.assertTrue(S.session_matches_phone_number(matching, "+92 303 5898936"))
+        self.assertFalse(S.session_matches_phone_number(other, "923035898936"))
+        self.assertFalse(S.session_matches_phone_number(matching, "invalid"))
+
+    def test_restore_skips_valid_session_for_another_number_and_uses_matching_previous(self):
+        other = self.db("other-primary.db", "923161545875:3@s.whatsapp.net")
+        matching = self.db("matching-previous.db", "923035898936:12@s.whatsapp.net")
+        self.storage.bucket.objects["whatsapp_session.db"] = self.bytes_of(other)
+        self.storage.bucket.objects["whatsapp_session.db.previous"] = self.bytes_of(matching)
+        target = self.root / "restore" / "whatsapp_session.db"
+
+        result = S.restore_session_from_storage(
+            self.storage,
+            "wa-sessions",
+            target,
+            expected_phone_number="923035898936",
+        )
+
+        self.assertTrue(result["restored"])
+        self.assertEqual(result["source"], "whatsapp_session.db.previous")
+        self.assertIn("whatsapp_session.db:account_identity_mismatch", result["errors"])
+        self.assertTrue(S.session_matches_phone_number(target, "923035898936"))
+
     def test_inspection_requires_a_real_linked_device(self):
         empty = self.root / "empty.db"
         conn = sqlite3.connect(empty)

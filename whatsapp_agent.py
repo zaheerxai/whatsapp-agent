@@ -10,6 +10,11 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
+from whatsapp_identity import (
+    build_session_object_names,
+    extract_bot_identities,
+    normalize_phone_number,
+)
 
 # 1. LOAD CONFIGURATION FIRST
 load_dotenv()
@@ -133,8 +138,26 @@ supabase: Client = create_client(supabase_url, supabase_key)
 # --- SESSION FILE + RENDER HEALTH ---
 LOCAL_SESSION_FILE = "whatsapp_session.db"
 SESSION_BUCKET = "wa-sessions"
-SESSION_OBJECT = "whatsapp_session.db"
-SESSION_PREVIOUS_OBJECT = "whatsapp_session.db.previous"
+
+# These identities are deliberately independent:
+# OWNER_SENDER_ID = the human administrator; WA_PAIRING_PHONE_NUMBER = the bot account.
+WA_AGENT_ID = (os.environ.get("WA_AGENT_ID") or "mojo").strip().lower()
+if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", WA_AGENT_ID):
+    raise ValueError("WA_AGENT_ID must be 1-64 lowercase letters, digits, '_' or '-'")
+WA_PAIRING_PHONE_NUMBER = (os.environ.get("WA_PAIRING_PHONE_NUMBER") or "").strip()
+WA_PAIRING_PHONE_DIGITS = normalize_phone_number(WA_PAIRING_PHONE_NUMBER)
+if WA_PAIRING_PHONE_NUMBER and not WA_PAIRING_PHONE_DIGITS:
+    raise ValueError("WA_PAIRING_PHONE_NUMBER must contain 7-15 international digits")
+
+# Scope every account's backup separately. Leaving the target unset preserves the
+# legacy object names for existing installations until they explicitly configure a profile.
+if WA_PAIRING_PHONE_DIGITS:
+    SESSION_OBJECT, SESSION_PREVIOUS_OBJECT = build_session_object_names(
+        WA_AGENT_ID, WA_PAIRING_PHONE_DIGITS
+    )
+else:
+    SESSION_OBJECT = "whatsapp_session.db"
+    SESSION_PREVIOUS_OBJECT = "whatsapp_session.db.previous"
 # Snapshot every 5 minutes; SQLite hashing prevents needless Storage uploads.
 SESSION_UPLOAD_INTERVAL_SEC = int(os.environ.get("SESSION_UPLOAD_SEC", "300"))
 ALLOW_NEW_WA_SESSION = (os.environ.get("ALLOW_NEW_WA_SESSION") or "0").strip().lower() in (
@@ -175,10 +198,12 @@ def _generate_pairing_code_locked(active_client):
     if active_client is None or not getattr(active_client, "is_connected", False):
         return None
 
-    owner = (os.environ.get("OWNER_SENDER_ID") or "").strip()
-    phone = "".join(ch for ch in owner if ch.isdigit())
-    if not 7 <= len(phone) <= 15:
-        raise ValueError("Configured owner phone is not usable for phone pairing")
+    phone = WA_PAIRING_PHONE_DIGITS
+    if not phone:
+        raise ValueError(
+            "Set WA_PAIRING_PHONE_NUMBER to the WhatsApp account Mojo should link; "
+            "OWNER_SENDER_ID is reserved for the human administrator."
+        )
 
     code = str(active_client.PairPhone(phone, show_push_notification=True)).strip()
     if not code:
@@ -229,6 +254,7 @@ _session_backup_worker_lock = threading.Lock()
 _session_backup_worker_active = False
 _session_connected_once = False
 _session_invalidated = False
+_session_identity_verified = not bool(WA_PAIRING_PHONE_DIGITS)
 _session_restore_source = "not_attempted"
 
 
@@ -286,6 +312,7 @@ def _download_session_from_bucket():
         primary_object=SESSION_OBJECT,
         previous_object=SESSION_PREVIOUS_OBJECT,
         allow_new_session=ALLOW_NEW_WA_SESSION,
+        expected_phone_number=WA_PAIRING_PHONE_DIGITS or None,
     )
     _session_restore_source = result.get("source") or (
         "new_pairing_allowed" if result.get("allow_new_session") else "none"
@@ -310,6 +337,8 @@ def _upload_session_to_bucket(force: bool = False) -> dict:
         return {"ok": False, "skipped": True, "reason": "local_mode"}
     if _session_invalidated:
         return {"ok": False, "skipped": True, "reason": "whatsapp_logged_out"}
+    if WA_PAIRING_PHONE_DIGITS and not _session_identity_verified:
+        return {"ok": False, "skipped": True, "reason": "agent_identity_unverified"}
     if not _session_connected_once:
         return {"ok": False, "skipped": True, "reason": "not_connected_yet"}
     if not force:
@@ -434,17 +463,31 @@ def get_session_path():
             return LOCAL_SESSION_FILE
         if os.path.exists(LOCAL_SESSION_FILE):
             validation = session_store.inspect_session_database(LOCAL_SESSION_FILE)
-            if validation["ok"]:
+            local_identity_matches = (
+                not WA_PAIRING_PHONE_DIGITS
+                or session_store.session_matches_phone_number(
+                    LOCAL_SESSION_FILE, WA_PAIRING_PHONE_DIGITS
+                )
+            )
+            if validation["ok"] and local_identity_matches:
                 _session_restore_source = "local_existing"
                 print(
                     f"[SESSION] Cloud host + valid local DB ({validation['bytes']} bytes, "
-                    f"{validation['devices']} device record(s)); uploads ENABLED"
+                    f"{validation['devices']} device record(s)); account profile matches; uploads ENABLED"
                 )
                 return LOCAL_SESSION_FILE
-            print(
-                f"[SESSION] Local cloud DB is not a valid linked-device session "
-                f"({validation['reason']}); trying Supabase snapshots..."
-            )
+            if validation["ok"] and not local_identity_matches:
+                quarantined = session_store.prepare_fresh_session(LOCAL_SESSION_FILE)
+                _session_restore_source = "local_identity_mismatch"
+                print(
+                    "[SESSION] Local SQLite session belongs to a different WhatsApp account; "
+                    f"quarantined {len(quarantined)} file(s) and restoring the configured agent profile..."
+                )
+            else:
+                print(
+                    f"[SESSION] Local cloud DB is not a valid linked-device session "
+                    f"({validation['reason']}); trying Supabase snapshots..."
+                )
         else:
             print("[SESSION] Cloud host has no local DB; restoring a verified Supabase snapshot...")
         _download_session_from_bucket()
@@ -485,6 +528,9 @@ def get_session_upload_status() -> dict:
         "restore_source": _session_restore_source,
         "allow_new_session": ALLOW_NEW_WA_SESSION,
         "force_new_session": FORCE_NEW_WA_SESSION,
+        "agent_id": WA_AGENT_ID,
+        "expected_bot_phone_configured": bool(WA_PAIRING_PHONE_DIGITS),
+        "bot_identity_verified": _session_identity_verified,
         "interval_sec": SESSION_UPLOAD_INTERVAL_SEC,
         "bucket": f"{SESSION_BUCKET}/{SESSION_OBJECT} (+ {SESSION_PREVIOUS_OBJECT})",
     }
@@ -1111,44 +1157,66 @@ def _server_of(jid_or_str) -> str:
     return str(getattr(jid_or_str, "Server", getattr(jid_or_str, "server", "")) or "").strip().lower()
 
 def refresh_bot_identities(client):
-    """Load bot phone + LID from session (whatsmeow Device)."""
+    """Read the active bot account identity from Neonize's persisted Device record."""
     global BOT_PN, BOT_LID
     try:
         me = client.get_me()
-        if not me:
-            return
-            
-        # Extract Phone
-        jid = getattr(me, "JID", None)
-        if jid:
-            BOT_PN = _user_of(jid) or BOT_PN
-            
-        # Extract LID: Check common attribute variations
-        for attr in ("LID", "Lid", "lid"):
-            lid_jid = getattr(me, attr, None)
-            if lid_jid:
-                u = _user_of(lid_jid)
-                if u:
-                    BOT_LID = u
-                    break
-                    
-        # Extract LID: Check nested paths if not found
-        if not BOT_LID:
-            for path in (("ID",), ("Device", "LID"), ("device", "LID")):
-                obj = me
-                try:
-                    for p in path:
-                        obj = getattr(obj, p, None)
-                    u = _user_of(obj)
-                    if u and (_server_of(obj) == "lid" or (obj and not _server_of(obj))):
-                        if u != BOT_PN:
-                            BOT_LID = u
-                            break
-                except Exception:
-                    pass
-        log.info("IDENTITY BOT_PN=%s BOT_LID=%s", BOT_PN, BOT_LID)
+        identity = extract_bot_identities(me)
+        # Replace, rather than retain, old values so a future account switch cannot
+        # leave a stale phone/LID in memory when the new Device record is incomplete.
+        BOT_PN = identity["phone_number"] or None
+        BOT_LID = identity["lid"] or None
+        log.info(
+            "IDENTITY refresh phone_detected=%s lid_detected=%s",
+            bool(BOT_PN),
+            bool(BOT_LID),
+        )
+        return bool(BOT_PN)
     except Exception as e:
-        log.warning("IDENTITY refresh failed: %s", e)
+        BOT_PN = None
+        BOT_LID = None
+        log.warning("IDENTITY refresh failed: %s", type(e).__name__)
+        return False
+
+
+def verify_bot_account_identity(client, reason: str = "connect") -> bool:
+    """Verify the connected WhatsApp account matches the configured pairing target."""
+    global _session_identity_verified
+    detected = refresh_bot_identities(client)
+
+    # Legacy installs without an explicit pairing target keep their existing
+    # storage behavior. New/profiled installs fail closed until the account matches.
+    if not WA_PAIRING_PHONE_DIGITS:
+        _session_identity_verified = True
+        return detected
+
+    actual = normalize_phone_number(BOT_PN)
+    _session_identity_verified = bool(detected and actual == WA_PAIRING_PHONE_DIGITS)
+    if _session_identity_verified:
+        log.info(
+            "IDENTITY verified agent=%s reason=%s expected_target_match=true",
+            WA_AGENT_ID,
+            reason,
+        )
+        return True
+
+    log.critical(
+        "IDENTITY mismatch/unavailable agent=%s reason=%s expected_suffix=%s detected_suffix=%s; "
+        "session backups are paused",
+        WA_AGENT_ID,
+        reason,
+        WA_PAIRING_PHONE_DIGITS[-2:],
+        actual[-2:] if actual else "unknown",
+    )
+    _session_owner_alert(
+        "🚨 Mojo connected to WhatsApp, but its detected account does not match "
+        "WA_PAIRING_PHONE_NUMBER (or the account identity could not be read). "
+        "I have paused session backups to protect other agent accounts. Verify the "
+        "pairing target and linked WhatsApp account before continuing.",
+        key="wa-agent-identity-mismatch",
+        cooldown_s=3600,
+    )
+    return False
 
 def learn_bot_lid_from_message(message, bot_pn):
     """Fallback: Learn LID from outbound traffic."""
@@ -3299,14 +3367,22 @@ def _session_owner_alert(text: str, key: str, cooldown_s: int = 900):
 
 @client.event(ConnectedEv)
 def on_connected(client: NewClient, event: ConnectedEv):
-    """On each successful login/reconnect, mark the session usable and back it up."""
+    """On each successful login/reconnect, identify the account before backup."""
     global _session_connected_once, _session_invalidated, _pairing_access_revoked
     try:
         _pairing_access_revoked = True
         _session_connected_once = True
         _session_invalidated = False
-        log.info("ConnectedEv — WhatsApp connected; starting presence and verified session backup")
-        print("[WHATSAPP] Connected — scheduling immediate verified session backup")
+
+        # The account's own PN/LID comes from Neonize's Device record. It must never
+        # be inferred from OWNER_SENDER_ID, which belongs to the human administrator.
+        identity_ok = verify_bot_account_identity(client, reason="ConnectedEv")
+        log.info(
+            "ConnectedEv — WhatsApp connected; identity_verified=%s agent=%s",
+            identity_ok if WA_PAIRING_PHONE_DIGITS else "not_required_for_legacy",
+            WA_AGENT_ID,
+        )
+        print("[WHATSAPP] Connected — checking bot identity before session backup")
         _send_presence_available("connect")
         start_presence_keepalive()
         _queue_session_backup(reason="ConnectedEv")
@@ -4394,7 +4470,7 @@ if __name__ == "__main__":
 
     try:
         client.connect()
-        refresh_bot_identities(client)
+        verify_bot_account_identity(client, reason="connect-return")
         # Mark linked device active immediately (ConnectedEv may already have
         # fired; this is a safe second shot if the event was missed on slow boot).
         try:
