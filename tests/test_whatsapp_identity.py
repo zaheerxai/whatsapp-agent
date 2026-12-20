@@ -53,28 +53,19 @@ class WhatsAppIdentityTests(unittest.TestCase):
     def test_no_device_returns_empty_identity(self):
         self.assertEqual(extract_bot_identities(None), {"phone_number": "", "lid": ""})
 
-    def test_session_objects_are_isolated_by_agent_and_number(self):
+    def test_session_objects_are_isolated_by_agent_not_phone_number(self):
         self.assertEqual(
-            build_session_object_names("mojo", "+92 303 5898936"),
+            build_session_object_names("mojo"),
             (
-                "agents/mojo/923035898936/whatsapp_session.db",
-                "agents/mojo/923035898936/whatsapp_session.db.previous",
+                "agents/mojo/whatsapp_session.db",
+                "agents/mojo/whatsapp_session.db.previous",
             ),
         )
-        self.assertNotEqual(
-            build_session_object_names("mojo", "923035898936"),
-            build_session_object_names("agent-two", "923035898936"),
-        )
-        self.assertNotEqual(
-            build_session_object_names("mojo", "923035898936"),
-            build_session_object_names("mojo", "14155550123"),
-        )
+        self.assertNotEqual(build_session_object_names("mojo"), build_session_object_names("agent-two"))
 
-    def test_rejects_unsafe_agent_id_and_invalid_number(self):
+    def test_rejects_unsafe_agent_id(self):
         with self.assertRaises(ValueError):
-            build_session_object_names("../other", "923035898936")
-        with self.assertRaises(ValueError):
-            build_session_object_names("mojo", "abc")
+            build_session_object_names("../other")
 
 
 if __name__ == "__main__":

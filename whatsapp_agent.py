@@ -1,6 +1,7 @@
 import os
 import time
 import base64
+import io
 import tempfile
 import re
 import json
@@ -10,11 +11,8 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
-from whatsapp_identity import (
-    build_session_object_names,
-    extract_bot_identities,
-    normalize_phone_number,
-)
+from whatsapp_identity import build_session_object_names, extract_bot_identities
+from whatsapp_pairing import QRRotationCycle
 
 # 1. LOAD CONFIGURATION FIRST
 load_dotenv()
@@ -139,25 +137,15 @@ supabase: Client = create_client(supabase_url, supabase_key)
 LOCAL_SESSION_FILE = "whatsapp_session.db"
 SESSION_BUCKET = "wa-sessions"
 
-# These identities are deliberately independent:
-# OWNER_SENDER_ID = the human administrator; WA_PAIRING_PHONE_NUMBER = the bot account.
+# OWNER_SENDER_ID is the human administrator. The linked WhatsApp account is
+# discovered from Neonize's Device record after the QR scan; it is never configured.
 WA_AGENT_ID = (os.environ.get("WA_AGENT_ID") or "mojo").strip().lower()
 if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", WA_AGENT_ID):
     raise ValueError("WA_AGENT_ID must be 1-64 lowercase letters, digits, '_' or '-'")
-WA_PAIRING_PHONE_NUMBER = (os.environ.get("WA_PAIRING_PHONE_NUMBER") or "").strip()
-WA_PAIRING_PHONE_DIGITS = normalize_phone_number(WA_PAIRING_PHONE_NUMBER)
-if WA_PAIRING_PHONE_NUMBER and not WA_PAIRING_PHONE_DIGITS:
-    raise ValueError("WA_PAIRING_PHONE_NUMBER must contain 7-15 international digits")
 
-# Scope every account's backup separately. Leaving the target unset preserves the
-# legacy object names for existing installations until they explicitly configure a profile.
-if WA_PAIRING_PHONE_DIGITS:
-    SESSION_OBJECT, SESSION_PREVIOUS_OBJECT = build_session_object_names(
-        WA_AGENT_ID, WA_PAIRING_PHONE_DIGITS
-    )
-else:
-    SESSION_OBJECT = "whatsapp_session.db"
-    SESSION_PREVIOUS_OBJECT = "whatsapp_session.db.previous"
+# Backups are scoped to the stable agent profile, not a phone number that may be
+# unknown until after pairing. A different concurrent bot uses a different WA_AGENT_ID.
+SESSION_OBJECT, SESSION_PREVIOUS_OBJECT = build_session_object_names(WA_AGENT_ID)
 # Snapshot every 5 minutes; SQLite hashing prevents needless Storage uploads.
 SESSION_UPLOAD_INTERVAL_SEC = int(os.environ.get("SESSION_UPLOAD_SEC", "300"))
 ALLOW_NEW_WA_SESSION = (os.environ.get("ALLOW_NEW_WA_SESSION") or "0").strip().lower() in (
@@ -173,73 +161,86 @@ except (TypeError, ValueError):
     WA_PAIRING_TOKEN_TTL_SECONDS = 3600
 _PAIRING_TOKEN_STARTED_AT = time.time()
 _pairing_access_revoked = False
-_pairing_last_request_at = 0.0
-_pairing_lock = threading.Lock()
-_pairing_code_value = None
-_pairing_code_created_at = 0.0
-_pairing_code_ready = threading.Event()
-_pairing_code_generation_active = False
-_PAIRING_CODE_CACHE_TTL_SECONDS = 140
+_pairing_lock = threading.RLock()
+_pairing_qr_state = QRRotationCycle(max_rotations=6)
+_pairing_qr_image_data_uri = None
+_pairing_qr_restart_worker_active = False
 
 # Explicitly quarantine a still-readable but server-revoked session and request a
-# fresh QR/pair-code pairing. Leave this OFF normally; turn it off after the new pair is backed up.
+# fresh QR pairing. Leave this OFF normally; turn it off after the new pair is backed up.
 FORCE_NEW_WA_SESSION = (os.environ.get("FORCE_NEW_WA_SESSION") or "0").strip().lower() in (
     "1", "true", "yes", "on"
 )
 
-def _generate_pairing_code_locked(active_client):
-    """Generate and cache a phone-link code while the fresh login socket is open.
 
-    Caller must hold _pairing_lock. Neonize requires PairPhone to be called after
-    the first QR event, not after the QR/login websocket has timed out.
-    """
-    global _pairing_code_value, _pairing_code_created_at
-
-    if active_client is None or not getattr(active_client, "is_connected", False):
-        return None
-
-    phone = WA_PAIRING_PHONE_DIGITS
-    if not phone:
-        raise ValueError(
-            "Set WA_PAIRING_PHONE_NUMBER to the WhatsApp account Mojo should link; "
-            "OWNER_SENDER_ID is reserved for the human administrator."
-        )
-
-    code = str(active_client.PairPhone(phone, show_push_notification=True)).strip()
-    if not code:
-        raise RuntimeError("WhatsApp returned an empty phone-pairing code")
-
-    _pairing_code_value = code
-    _pairing_code_created_at = time.time()
-    _pairing_code_ready.set()
-    log.info("PAIRING_CODE_READY source=early_qr_handshake")
-    return code
-
-
-def _capture_pairing_code_on_qr(active_client, _qr_data):
-    """Schedule PairPhone after the first QR callback without re-entering Go inline."""
-    global _pairing_code_generation_active
-    if not FORCE_NEW_WA_SESSION or not WA_PAIRING_TOKEN or _session_connected_once:
-        return
+def _request_pairing_qr_cycle_restart(active_client):
+    """Stop the current unauthenticated socket outside Neonize's QR callback."""
+    global _pairing_qr_restart_worker_active
     with _pairing_lock:
-        if _pairing_code_value or _pairing_code_generation_active:
+        if _pairing_qr_restart_worker_active:
             return
-        _pairing_code_generation_active = True
+        _pairing_qr_restart_worker_active = True
 
     def worker():
-        global _pairing_code_generation_active
+        global _pairing_qr_restart_worker_active
         try:
-            with _pairing_lock:
-                if not _pairing_code_value and not _session_connected_once:
-                    _generate_pairing_code_locked(active_client)
+            # Let the Go callback unwind before cancelling the connection.
+            time.sleep(0.25)
+            if not _session_connected_once:
+                active_client.stop()
         except Exception as exc:
-            # Never log the code, phone number, token, or QR payload.
-            log.warning("Early WhatsApp pairing-code request failed: %s", type(exc).__name__)
+            log.warning("PAIRING_QR_RESTART stop failed: %s", type(exc).__name__)
         finally:
             with _pairing_lock:
-                _pairing_code_generation_active = False
+                _pairing_qr_restart_worker_active = False
+            # If the native socket did not return after Stop(), let Render restart
+            # the whole process rather than leaving the QR page stuck forever.
+            time.sleep(8)
+            if _pairing_qr_state.restart_requested and not _session_connected_once:
+                log.critical("PAIRING_QR_RESTART watchdog forcing process restart")
+                os._exit(75)
 
-    threading.Thread(target=worker, name="whatsapp-pairing-code", daemon=True).start()
+    threading.Thread(target=worker, name="whatsapp-qr-cycle-restart", daemon=True).start()
+
+
+def _capture_live_pairing_qr(active_client, qr_payload):
+    """Capture WhatsApp's native rotating QR and restart after six expired scans."""
+    global _pairing_qr_image_data_uri
+    if not FORCE_NEW_WA_SESSION or not WA_PAIRING_TOKEN or _session_connected_once:
+        return
+
+    restart = False
+    with _pairing_lock:
+        action = _pairing_qr_state.accept(qr_payload, connected=_session_connected_once)
+        if action == "qr":
+            try:
+                import segno
+                image_buffer = io.BytesIO()
+                segno.make_qr(bytes(qr_payload)).save(
+                    image_buffer, kind="png", scale=8, border=4
+                )
+                _pairing_qr_image_data_uri = (
+                    "data:image/png;base64,"
+                    + base64.b64encode(image_buffer.getvalue()).decode("ascii")
+                )
+                log.info(
+                    "PAIRING_QR_READY rotation=%s/6 generation=%s",
+                    _pairing_qr_state.rotation,
+                    _pairing_qr_state.generation,
+                )
+            except Exception as exc:
+                _pairing_qr_image_data_uri = None
+                log.warning("PAIRING_QR_RENDER failed: %s", type(exc).__name__)
+        elif action == "restart":
+            _pairing_qr_image_data_uri = None
+            restart = True
+            log.warning(
+                "PAIRING_QR_ROTATIONS_EXHAUSTED count=6 generation=%s; restarting login cycle",
+                _pairing_qr_state.generation,
+            )
+
+    if restart:
+        _request_pairing_qr_cycle_restart(active_client)
 
 
 # Set once at startup by get_session_path(). True = laptop/dev → never touch the
@@ -254,7 +255,7 @@ _session_backup_worker_lock = threading.Lock()
 _session_backup_worker_active = False
 _session_connected_once = False
 _session_invalidated = False
-_session_identity_verified = not bool(WA_PAIRING_PHONE_DIGITS)
+_session_identity_verified = False
 _session_restore_source = "not_attempted"
 
 
@@ -312,7 +313,6 @@ def _download_session_from_bucket():
         primary_object=SESSION_OBJECT,
         previous_object=SESSION_PREVIOUS_OBJECT,
         allow_new_session=ALLOW_NEW_WA_SESSION,
-        expected_phone_number=WA_PAIRING_PHONE_DIGITS or None,
     )
     _session_restore_source = result.get("source") or (
         "new_pairing_allowed" if result.get("allow_new_session") else "none"
@@ -337,7 +337,7 @@ def _upload_session_to_bucket(force: bool = False) -> dict:
         return {"ok": False, "skipped": True, "reason": "local_mode"}
     if _session_invalidated:
         return {"ok": False, "skipped": True, "reason": "whatsapp_logged_out"}
-    if WA_PAIRING_PHONE_DIGITS and not _session_identity_verified:
+    if not _session_identity_verified or not BOT_PN:
         return {"ok": False, "skipped": True, "reason": "agent_identity_unverified"}
     if not _session_connected_once:
         return {"ok": False, "skipped": True, "reason": "not_connected_yet"}
@@ -353,6 +353,10 @@ def _upload_session_to_bucket(force: bool = False) -> dict:
         return {"ok": False, "skipped": True, "reason": "no_local_file"}
 
     size, mtime = stat
+    # Never back up a valid SQLite database unless its linked-device JID belongs
+    # to the account detected from the live Neonize Device record.
+    if not session_store.session_matches_phone_number(LOCAL_SESSION_FILE, BOT_PN):
+        return {"ok": False, "skipped": True, "reason": "session_database_identity_mismatch"}
     with _session_upload_lock:
         try:
             result = session_store.backup_session_to_storage(
@@ -463,26 +467,13 @@ def get_session_path():
             return LOCAL_SESSION_FILE
         if os.path.exists(LOCAL_SESSION_FILE):
             validation = session_store.inspect_session_database(LOCAL_SESSION_FILE)
-            local_identity_matches = (
-                not WA_PAIRING_PHONE_DIGITS
-                or session_store.session_matches_phone_number(
-                    LOCAL_SESSION_FILE, WA_PAIRING_PHONE_DIGITS
-                )
-            )
-            if validation["ok"] and local_identity_matches:
+            if validation["ok"]:
                 _session_restore_source = "local_existing"
                 print(
-                    f"[SESSION] Cloud host + valid local DB ({validation['bytes']} bytes, "
-                    f"{validation['devices']} device record(s)); account profile matches; uploads ENABLED"
+                    f"[SESSION] Cloud host + valid session for agent profile '{WA_AGENT_ID}' "
+                    f"({validation['bytes']} bytes, {validation['devices']} device record(s)); uploads ENABLED"
                 )
                 return LOCAL_SESSION_FILE
-            if validation["ok"] and not local_identity_matches:
-                quarantined = session_store.prepare_fresh_session(LOCAL_SESSION_FILE)
-                _session_restore_source = "local_identity_mismatch"
-                print(
-                    "[SESSION] Local SQLite session belongs to a different WhatsApp account; "
-                    f"quarantined {len(quarantined)} file(s) and restoring the configured agent profile..."
-                )
             else:
                 print(
                     f"[SESSION] Local cloud DB is not a valid linked-device session "
@@ -529,7 +520,7 @@ def get_session_upload_status() -> dict:
         "allow_new_session": ALLOW_NEW_WA_SESSION,
         "force_new_session": FORCE_NEW_WA_SESSION,
         "agent_id": WA_AGENT_ID,
-        "expected_bot_phone_configured": bool(WA_PAIRING_PHONE_DIGITS),
+        "bot_identity_detected": bool(BOT_PN),
         "bot_identity_verified": _session_identity_verified,
         "interval_sec": SESSION_UPLOAD_INTERVAL_SEC,
         "bucket": f"{SESSION_BUCKET}/{SESSION_OBJECT} (+ {SESSION_PREVIOUS_OBJECT})",
@@ -635,54 +626,81 @@ def start_health_server():
 <title>Link Mojo to WhatsApp</title>
 <style>
 :root{color-scheme:dark;font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#0b1020;color:#edf2ff}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:22px}
-main{width:min(100%,480px);background:#151d32;border:1px solid #2c3854;border-radius:20px;padding:26px;box-shadow:0 18px 60px #0006}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:18px}
+main{width:min(100%,460px);background:#151d32;border:1px solid #2c3854;border-radius:20px;padding:24px;box-shadow:0 18px 60px #0006;text-align:center}
 h1{font-size:25px;margin:0 0 10px}p{color:#b9c5dc;line-height:1.55}
-label{display:block;margin:18px 0 8px;font-weight:650}
+label{display:block;text-align:left;margin:18px 0 8px;font-weight:650}
 input{width:100%;padding:14px;border-radius:10px;border:1px solid #435273;background:#0c1427;color:#fff;font-size:16px}
 button{border:0;border-radius:10px;padding:13px 16px;background:#29b56f;color:#061b11;font-weight:750;font-size:15px;cursor:pointer;margin-top:14px;width:100%}
-button:disabled{opacity:.55;cursor:wait}.code{font-size:34px;letter-spacing:7px;text-align:center;font-weight:800;background:#0b1425;border:1px dashed #6f85ad;border-radius:12px;padding:18px;margin:18px 0;color:#fff}
-.note{font-size:13px}.error{color:#ffb6b6}.success{color:#9df0bd}
+button:disabled{opacity:.55;cursor:wait}.qr-wrap{display:grid;place-items:center;background:#fff;border-radius:16px;padding:14px;margin:18px auto;min-height:270px;width:min(100%,300px)}
+#qr{display:block;width:100%;height:auto;image-rendering:pixelated}#qr[hidden]{display:none}
+.status{font-size:14px;min-height:42px}.note{font-size:12px;color:#90a0bc}.success{color:#9df0bd}.error{color:#ffb6b6}.rotation{font-weight:750;color:#dce7ff}
 </style>
 </head>
 <body><main>
 <h1>Link Mojo to WhatsApp</h1>
-<p>This page generates a temporary phone-number linking code for the WhatsApp number configured as Mojo's owner.</p>
+<p>Enter the temporary access token to open the live QR. Scan it from the WhatsApp account you want Mojo to use.</p>
 <form id="pairForm">
 <label for="token">Temporary pairing access token</label>
-<input id="token" type="password" autocomplete="off" required placeholder="Paste the access token from ChatGPT">
-<button id="generate" type="submit">Generate WhatsApp pairing code</button>
+<input id="token" type="password" autocomplete="off" required placeholder="Paste the access token">
+<button id="start" type="submit">Start live QR pairing</button>
 </form>
-<div id="result" hidden>
-<div class="code" id="pairCode"></div>
-<button id="copy" type="button">Copy pairing code</button>
-<p class="success">Now open WhatsApp on this phone:</p>
-<p>Settings → Linked devices → Link a device → <b>Link with phone number instead</b>. Enter the code above.</p>
+<div id="live" hidden>
+<div class="rotation" id="rotation">Preparing QR rotation…</div>
+<div class="qr-wrap"><img id="qr" alt="Live WhatsApp linking QR code" hidden></div>
+<p class="status" id="status" role="status">Waiting for WhatsApp to issue a QR…</p>
+<p class="note">On your phone: WhatsApp → Linked devices → Link a device, then scan this QR. The QR refreshes automatically. Six unscanned rotations trigger a fresh pairing cycle.</p>
 </div>
-<p id="message" class="note" role="status">The access token is sent only in the HTTPS request body. It is not added to this page's URL.</p>
+<p id="message" class="note" role="status">Your token is sent only in the HTTPS request body, never in the page URL.</p>
 </main>
 <script>
-const form=document.getElementById('pairForm');
-const button=document.getElementById('generate');
-const message=document.getElementById('message');
-form.addEventListener('submit',async(e)=>{
- e.preventDefault();button.disabled=true;button.textContent='Requesting code…';message.textContent='';
- document.getElementById('result').hidden=true;
+const form=document.getElementById('pairForm'), start=document.getElementById('start');
+const message=document.getElementById('message'), live=document.getElementById('live');
+const qr=document.getElementById('qr'), statusEl=document.getElementById('status');
+const rotationEl=document.getElementById('rotation');
+let token='', lastGeneration=0, pollTimer=null, busy=false, stopped=false;
+async function poll(){
+ if(busy||stopped)return; busy=true;
  try{
-  const response=await fetch('/pair/code',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({token:document.getElementById('token').value})});
+  const response=await fetch('/pair/live',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({token,last_generation:lastGeneration})});
   const data=await response.json();
-  if(!response.ok)throw new Error(data.error||'Pairing code could not be generated.');
-  document.getElementById('pairCode').textContent=data.code;
-  document.getElementById('result').hidden=false;
-  message.textContent=data.message||'Use the code promptly. Request another if WhatsApp says it expired.';
-  message.className='note success';
+  if(!response.ok)throw new Error(data.error||'Live pairing is unavailable.');
+  if(data.status==='connected'){
+   stopped=true;clearInterval(pollTimer);qr.hidden=true;rotationEl.textContent='WhatsApp linked';
+   statusEl.textContent='Mojo is connected. QR rotation has stopped.';statusEl.className='status success';
+   message.textContent='Account detected successfully. You can close this page.';message.className='note success';return;
+  }
+  if(data.status==='qr'){
+   if(data.image&&data.generation!==lastGeneration){qr.src=data.image;qr.hidden=false;lastGeneration=data.generation;}
+   rotationEl.textContent='Live QR '+data.rotation+' / 6';
+   statusEl.textContent='Scan this QR with the WhatsApp account you want to link. It will refresh automatically.';
+   statusEl.className='status success';
+  }else if(data.status==='restarting'){
+   qr.hidden=true;rotationEl.textContent='Refreshing pairing cycle';
+   statusEl.textContent='Six QR rotations expired without a scan. Mojo is restarting the login cycle automatically.';
+  }else{
+   qr.hidden=true;rotationEl.textContent='Waiting for QR';
+   statusEl.textContent='Waiting for WhatsApp to issue the next live QR…';
+  }
+ }catch(err){
+  statusEl.textContent=err.message;statusEl.className='status error';
+  if(/invalid or expired|unauthorized/i.test(err.message)){stopped=true;clearInterval(pollTimer);}
+ }finally{busy=false;}
+}
+form.addEventListener('submit',async(e)=>{
+ e.preventDefault();token=document.getElementById('token').value;
+ start.disabled=true;start.textContent='Opening live pairing…';message.textContent='';
+ try{
+  const response=await fetch('/pair/live',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({token,last_generation:0})});
+  const data=await response.json();if(!response.ok)throw new Error(data.error||'Pairing could not be started.');
+  form.hidden=true;live.hidden=false;stopped=false;lastGeneration=0;
+  if(data.status==='connected'){
+   stopped=true;rotationEl.textContent='WhatsApp linked';statusEl.textContent='Mojo is already connected.';statusEl.className='status success';
+  }else{
+   await poll();pollTimer=setInterval(poll,1500);
+  }
  }catch(err){message.textContent=err.message;message.className='note error';}
- finally{button.disabled=false;button.textContent='Generate WhatsApp pairing code';}
-});
-document.getElementById('copy').addEventListener('click',async()=>{
- const code=document.getElementById('pairCode').textContent;
- try{await navigator.clipboard.writeText(code);document.getElementById('copy').textContent='Copied';}
- catch(e){document.getElementById('copy').textContent='Select and copy the code above';}
+ finally{start.disabled=false;start.textContent='Start live QR pairing';}
 });
 </script>
 </body></html>"""
@@ -696,12 +714,10 @@ document.getElementById('copy').addEventListener('click',async()=>{
             self.end_headers()
             self.wfile.write(data)
 
-        def _pair_code(self):
+        def _pair_live(self):
             import hmac
             import json as _json
-            import re as _re
 
-            global _pairing_last_request_at
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if length <= 0 or length > 2048:
@@ -715,65 +731,42 @@ document.getElementById('copy').addEventListener('click',async()=>{
             supplied = str(payload.get("token") or "")
             if (
                 not WA_PAIRING_TOKEN
-                or _pairing_access_revoked
                 or time.time() - _PAIRING_TOKEN_STARTED_AT > WA_PAIRING_TOKEN_TTL_SECONDS
                 or not hmac.compare_digest(supplied, WA_PAIRING_TOKEN)
             ):
                 self._send_json(404, {"ok": False, "error": "Pairing access is invalid or expired."})
                 return
 
-            if not FORCE_NEW_WA_SESSION or _session_connected_once:
-                self._send_json(409, {"ok": False, "error": "Mojo is already paired or pairing is not enabled."})
+            # A successful scan revokes new pairing actions, but this endpoint still
+            # reports the completed state to the already-authorized browser.
+            if _session_connected_once:
+                self._send_json(200, {"ok": True, "status": "connected"})
+                return
+            if _pairing_access_revoked or not FORCE_NEW_WA_SESSION:
+                self._send_json(409, {"ok": False, "error": "Live pairing is not enabled."})
                 return
 
-            active_client = globals().get("client")
-            if active_client is None:
-                self._send_json(503, {"ok": False, "error": "WhatsApp pairing client is not ready yet. Retry shortly."})
-                return
+            try:
+                last_generation = int(payload.get("last_generation", 0))
+            except (TypeError, ValueError):
+                last_generation = 0
 
-            if _pairing_code_generation_active and not _pairing_code_ready.is_set():
-                _pairing_code_ready.wait(timeout=8)
-
-            code = None
             with _pairing_lock:
-                now = time.time()
-                cache_age = now - _pairing_code_created_at if _pairing_code_value else None
-                is_connected = bool(getattr(active_client, "is_connected", False))
-
-                # PairPhone is generated on the first QR callback. Reuse it briefly;
-                # otherwise request a fresh one while the login socket is still open.
-                if _pairing_code_value and cache_age is not None and cache_age <= 30:
-                    code = _pairing_code_value
-                elif is_connected:
-                    if now - _pairing_last_request_at < 15:
-                        if _pairing_code_value and cache_age is not None and cache_age <= _PAIRING_CODE_CACHE_TTL_SECONDS:
-                            code = _pairing_code_value
-                        else:
-                            self._send_json(429, {"ok": False, "error": "Wait 15 seconds before requesting another code."})
-                            return
-                    else:
-                        _pairing_last_request_at = now
-                        try:
-                            code = _generate_pairing_code_locked(active_client)
-                        except Exception as exc:
-                            log.warning("Phone-number pairing code request failed: %s", type(exc).__name__)
-                            self._send_json(503, {"ok": False, "error": "WhatsApp could not issue a pairing code yet. Retry shortly."})
-                            return
-                elif _pairing_code_value and cache_age is not None and cache_age <= _PAIRING_CODE_CACHE_TTL_SECONDS:
-                    code = _pairing_code_value
-
-            if not code:
-                self._send_json(503, {"ok": False, "error": "The temporary WhatsApp login window expired. Ask me here to reopen pairing; you do not need Render or a terminal."})
-                return
-
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "code": str(code),
-                    "message": "Enter this code in WhatsApp now. The code is temporary; request a new one if it expires.",
-                },
-            )
+                state = _pairing_qr_state.snapshot()
+                image = (
+                    _pairing_qr_image_data_uri
+                    if state["generation"] != last_generation
+                    else None
+                )
+            response = {
+                "ok": True,
+                "status": state["status"],
+                "generation": state["generation"],
+                "rotation": state["rotation"],
+                "rotation_limit": state["max_rotations"],
+                "image": image,
+            }
+            self._send_json(200, response)
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -789,8 +782,8 @@ document.getElementById('copy').addEventListener('click',async()=>{
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
-            if path == "/pair/code":
-                self._pair_code()
+            if path == "/pair/live":
+                self._pair_live()
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -1180,40 +1173,28 @@ def refresh_bot_identities(client):
 
 
 def verify_bot_account_identity(client, reason: str = "connect") -> bool:
-    """Verify the connected WhatsApp account matches the configured pairing target."""
+    """Accept the active WhatsApp account only when Neonize identifies its PN."""
     global _session_identity_verified
     detected = refresh_bot_identities(client)
-
-    # Legacy installs without an explicit pairing target keep their existing
-    # storage behavior. New/profiled installs fail closed until the account matches.
-    if not WA_PAIRING_PHONE_DIGITS:
-        _session_identity_verified = True
-        return detected
-
-    actual = normalize_phone_number(BOT_PN)
-    _session_identity_verified = bool(detected and actual == WA_PAIRING_PHONE_DIGITS)
+    _session_identity_verified = bool(detected and BOT_PN)
     if _session_identity_verified:
         log.info(
-            "IDENTITY verified agent=%s reason=%s expected_target_match=true",
+            "IDENTITY verified agent=%s reason=%s phone_detected=true lid_detected=%s",
             WA_AGENT_ID,
             reason,
+            bool(BOT_LID),
         )
         return True
 
     log.critical(
-        "IDENTITY mismatch/unavailable agent=%s reason=%s expected_suffix=%s detected_suffix=%s; "
-        "session backups are paused",
+        "IDENTITY unavailable agent=%s reason=%s; session backups are paused",
         WA_AGENT_ID,
         reason,
-        WA_PAIRING_PHONE_DIGITS[-2:],
-        actual[-2:] if actual else "unknown",
     )
     _session_owner_alert(
-        "🚨 Mojo connected to WhatsApp, but its detected account does not match "
-        "WA_PAIRING_PHONE_NUMBER (or the account identity could not be read). "
-        "I have paused session backups to protect other agent accounts. Verify the "
-        "pairing target and linked WhatsApp account before continuing.",
-        key="wa-agent-identity-mismatch",
+        "⚠️ Mojo connected to WhatsApp, but Neonize could not detect the linked account's phone identity. "
+        "Session backups are paused to avoid storing an unidentified account. Check the WhatsApp Device record.",
+        key="wa-agent-identity-unavailable",
         cooldown_s=3600,
     )
     return False
@@ -3005,10 +2986,9 @@ print("Connecting... PLEASE WAIT FOR THE QR CODE.")
 # Resolve session path (local file wins for testing; otherwise pull from Supabase Storage)
 session_db = get_session_path()
 client = NewClient(session_db)
-# Generate the phone-link code immediately when Neonize receives the first QR event.
-# This callback is invoked directly from the login QR channel, before the 160s timeout.
+# Capture WhatsApp's native QR payload. It rotates live; no phone number is required.
 if FORCE_NEW_WA_SESSION and WA_PAIRING_TOKEN:
-    client.qr(_capture_pairing_code_on_qr)
+    client.qr(_capture_live_pairing_qr)
 # Inject the LLM client and model name into the admin commands module
 admin_commands.init(supabase, client, get_contacts_maps, client_ai, MODEL_NAME)
 
@@ -3369,17 +3349,21 @@ def _session_owner_alert(text: str, key: str, cooldown_s: int = 900):
 def on_connected(client: NewClient, event: ConnectedEv):
     """On each successful login/reconnect, identify the account before backup."""
     global _session_connected_once, _session_invalidated, _pairing_access_revoked
+    global _pairing_qr_image_data_uri
     try:
         _pairing_access_revoked = True
         _session_connected_once = True
         _session_invalidated = False
+        with _pairing_lock:
+            _pairing_qr_state.mark_connected()
+            _pairing_qr_image_data_uri = None
 
         # The account's own PN/LID comes from Neonize's Device record. It must never
         # be inferred from OWNER_SENDER_ID, which belongs to the human administrator.
         identity_ok = verify_bot_account_identity(client, reason="ConnectedEv")
         log.info(
             "ConnectedEv — WhatsApp connected; identity_verified=%s agent=%s",
-            identity_ok if WA_PAIRING_PHONE_DIGITS else "not_required_for_legacy",
+            identity_ok,
             WA_AGENT_ID,
         )
         print("[WHATSAPP] Connected — checking bot identity before session backup")
@@ -4468,18 +4452,40 @@ if __name__ == "__main__":
     scheduler_thread.start()
     print("[SYSTEM] Background reminder scheduler started.")
 
-    try:
-        client.connect()
-        verify_bot_account_identity(client, reason="connect-return")
-        # Mark linked device active immediately (ConnectedEv may already have
-        # fired; this is a safe second shot if the event was missed on slow boot).
+    retry_delay = 3
+    while True:
         try:
-            _send_presence_available("startup")
-            start_presence_keepalive()
-        except Exception as _pe:
-            log.warning("startup presence failed: %s", _pe)
-        # Persist the session as soon as we are connected (covers first QR scan too).
-        # force=True so the fingerprint is seeded even if size/mtime look "new".
-        _upload_session_to_bucket(force=True)
-    except Exception as e:
-        log.critical(f"CRITICAL ERROR on startup: {e}")
+            client.connect()
+        except Exception as e:
+            if _session_connected_once or not (FORCE_NEW_WA_SESSION and WA_PAIRING_TOKEN):
+                log.critical("CRITICAL ERROR on startup: %s", e)
+                break
+            log.warning("WhatsApp pairing connection ended before scan; restarting login cycle: %s", type(e).__name__)
+
+        if _session_connected_once:
+            verify_bot_account_identity(client, reason="connect-return")
+            try:
+                _send_presence_available("startup")
+                start_presence_keepalive()
+            except Exception as _pe:
+                log.warning("startup presence failed: %s", _pe)
+            _upload_session_to_bucket(force=True)
+            break
+
+        if not (FORCE_NEW_WA_SESSION and WA_PAIRING_TOKEN):
+            log.warning("WhatsApp connect returned before a linked session was established; stopping startup loop.")
+            break
+
+        # The seventh QR event means all six previously displayed QR rotations
+        # expired unscanned. Stop/reconnect creates a new WhatsApp login handshake.
+        with _pairing_lock:
+            exhausted = _pairing_qr_state.restart_requested
+            _pairing_qr_state.reset_cycle()
+            _pairing_qr_image_data_uri = None
+            _pairing_qr_restart_worker_active = False
+        log.info(
+            "PAIRING_QR_CYCLE_RESTART complete reason=%s; next cycle begins",
+            "six_unscanned" if exhausted else "login_socket_ended",
+        )
+        time.sleep(retry_delay)
+        retry_delay = min(retry_delay * 2, 20)

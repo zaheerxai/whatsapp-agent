@@ -84,13 +84,14 @@ def extract_bot_identities(device: Any) -> dict[str, str]:
     return {"phone_number": phone, "lid": lid}
 
 
-def build_session_object_names(agent_id: str, phone_number: str) -> tuple[str, str]:
-    """Return isolated Supabase Storage object keys for one agent/account pair."""
+def build_session_object_names(agent_id: str) -> tuple[str, str]:
+    """Return isolated Supabase Storage object keys for a stable agent profile.
+
+    The linked WhatsApp phone number is intentionally not part of configuration
+    or the object path: it is discovered only after a user scans the live QR.
+    """
     profile = (agent_id or "").strip().lower()
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile):
         raise ValueError("WA_AGENT_ID must be 1-64 lowercase letters, digits, '_' or '-'")
-    phone = normalize_phone_number(phone_number)
-    if not phone:
-        raise ValueError("WA_PAIRING_PHONE_NUMBER must contain 7-15 international digits")
-    prefix = f"agents/{profile}/{phone}/whatsapp_session.db"
+    prefix = f"agents/{profile}/whatsapp_session.db"
     return prefix, prefix + ".previous"
