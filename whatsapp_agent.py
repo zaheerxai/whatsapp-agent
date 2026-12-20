@@ -152,12 +152,70 @@ _PAIRING_TOKEN_STARTED_AT = time.time()
 _pairing_access_revoked = False
 _pairing_last_request_at = 0.0
 _pairing_lock = threading.Lock()
+_pairing_code_value = None
+_pairing_code_created_at = 0.0
+_pairing_code_ready = threading.Event()
+_pairing_code_generation_active = False
+_PAIRING_CODE_CACHE_TTL_SECONDS = 140
 
 # Explicitly quarantine a still-readable but server-revoked session and request a
 # fresh QR/pair-code pairing. Leave this OFF normally; turn it off after the new pair is backed up.
 FORCE_NEW_WA_SESSION = (os.environ.get("FORCE_NEW_WA_SESSION") or "0").strip().lower() in (
     "1", "true", "yes", "on"
 )
+
+def _generate_pairing_code_locked(active_client):
+    """Generate and cache a phone-link code while the fresh login socket is open.
+
+    Caller must hold _pairing_lock. Neonize requires PairPhone to be called after
+    the first QR event, not after the QR/login websocket has timed out.
+    """
+    global _pairing_code_value, _pairing_code_created_at
+
+    if active_client is None or not getattr(active_client, "is_connected", False):
+        return None
+
+    owner = (os.environ.get("OWNER_SENDER_ID") or "").strip()
+    phone = "".join(ch for ch in owner if ch.isdigit())
+    if not 7 <= len(phone) <= 15:
+        raise ValueError("Configured owner phone is not usable for phone pairing")
+
+    code = str(active_client.PairPhone(phone, show_push_notification=True)).strip()
+    if not code:
+        raise RuntimeError("WhatsApp returned an empty phone-pairing code")
+
+    _pairing_code_value = code
+    _pairing_code_created_at = time.time()
+    _pairing_code_ready.set()
+    log.info("PAIRING_CODE_READY source=early_qr_handshake")
+    return code
+
+
+def _capture_pairing_code_on_qr(active_client, _qr_data):
+    """Schedule PairPhone after the first QR callback without re-entering Go inline."""
+    global _pairing_code_generation_active
+    if not FORCE_NEW_WA_SESSION or not WA_PAIRING_TOKEN or _session_connected_once:
+        return
+    with _pairing_lock:
+        if _pairing_code_value or _pairing_code_generation_active:
+            return
+        _pairing_code_generation_active = True
+
+    def worker():
+        global _pairing_code_generation_active
+        try:
+            with _pairing_lock:
+                if not _pairing_code_value and not _session_connected_once:
+                    _generate_pairing_code_locked(active_client)
+        except Exception as exc:
+            # Never log the code, phone number, token, or QR payload.
+            log.warning("Early WhatsApp pairing-code request failed: %s", type(exc).__name__)
+        finally:
+            with _pairing_lock:
+                _pairing_code_generation_active = False
+
+    threading.Thread(target=worker, name="whatsapp-pairing-code", daemon=True).start()
+
 
 # Set once at startup by get_session_path(). True = laptop/dev → never touch the
 # shared production session bucket.
@@ -623,28 +681,44 @@ document.getElementById('copy').addEventListener('click',async()=>{
                 return
 
             active_client = globals().get("client")
-            if active_client is None or not getattr(active_client, "is_connected", False):
-                self._send_json(503, {"ok": False, "error": "WhatsApp is still connecting. Try again in a moment."})
+            if active_client is None:
+                self._send_json(503, {"ok": False, "error": "WhatsApp pairing client is not ready yet. Retry shortly."})
                 return
 
-            owner = (os.environ.get("OWNER_SENDER_ID") or "").strip()
-            phone = _re.sub(r"\D", "", owner)
-            if not 7 <= len(phone) <= 15:
-                self._send_json(503, {"ok": False, "error": "The configured owner number is not usable for phone pairing."})
-                return
+            if _pairing_code_generation_active and not _pairing_code_ready.is_set():
+                _pairing_code_ready.wait(timeout=8)
 
+            code = None
             with _pairing_lock:
                 now = time.time()
-                if now - _pairing_last_request_at < 15:
-                    self._send_json(429, {"ok": False, "error": "Wait 15 seconds before requesting another code."})
-                    return
-                _pairing_last_request_at = now
-                try:
-                    code = active_client.PairPhone(phone, show_push_notification=True)
-                except Exception as exc:
-                    log.warning("Phone-number pairing code request failed: %s", type(exc).__name__)
-                    self._send_json(503, {"ok": False, "error": "WhatsApp could not issue a pairing code yet. Retry shortly."})
-                    return
+                cache_age = now - _pairing_code_created_at if _pairing_code_value else None
+                is_connected = bool(getattr(active_client, "is_connected", False))
+
+                # PairPhone is generated on the first QR callback. Reuse it briefly;
+                # otherwise request a fresh one while the login socket is still open.
+                if _pairing_code_value and cache_age is not None and cache_age <= 30:
+                    code = _pairing_code_value
+                elif is_connected:
+                    if now - _pairing_last_request_at < 15:
+                        if _pairing_code_value and cache_age is not None and cache_age <= _PAIRING_CODE_CACHE_TTL_SECONDS:
+                            code = _pairing_code_value
+                        else:
+                            self._send_json(429, {"ok": False, "error": "Wait 15 seconds before requesting another code."})
+                            return
+                    else:
+                        _pairing_last_request_at = now
+                        try:
+                            code = _generate_pairing_code_locked(active_client)
+                        except Exception as exc:
+                            log.warning("Phone-number pairing code request failed: %s", type(exc).__name__)
+                            self._send_json(503, {"ok": False, "error": "WhatsApp could not issue a pairing code yet. Retry shortly."})
+                            return
+                elif _pairing_code_value and cache_age is not None and cache_age <= _PAIRING_CODE_CACHE_TTL_SECONDS:
+                    code = _pairing_code_value
+
+            if not code:
+                self._send_json(503, {"ok": False, "error": "The temporary WhatsApp login window expired. Ask me here to reopen pairing; you do not need Render or a terminal."})
+                return
 
             self._send_json(
                 200,
@@ -2863,6 +2937,10 @@ print("Connecting... PLEASE WAIT FOR THE QR CODE.")
 # Resolve session path (local file wins for testing; otherwise pull from Supabase Storage)
 session_db = get_session_path()
 client = NewClient(session_db)
+# Generate the phone-link code immediately when Neonize receives the first QR event.
+# This callback is invoked directly from the login QR channel, before the 160s timeout.
+if FORCE_NEW_WA_SESSION and WA_PAIRING_TOKEN:
+    client.qr(_capture_pairing_code_on_qr)
 # Inject the LLM client and model name into the admin commands module
 admin_commands.init(supabase, client, get_contacts_maps, client_ai, MODEL_NAME)
 
