@@ -37,6 +37,7 @@ from neonize.client import NewClient
 from neonize.events import (
     MessageEv,
     ConnectedEv,
+    PairStatusEv,
     DisconnectedEv,
     LoggedOutEv,
     ConnectFailureEv,
@@ -224,18 +225,28 @@ def _capture_live_pairing_qr(active_client, qr_payload):
                     + base64.b64encode(image_buffer.getvalue()).decode("ascii")
                 )
                 log.info(
-                    "PAIRING_QR_READY rotation=%s/6 generation=%s",
+                    "PAIRING_QR_READY rotation=%s/6 generation=%s cycle=%s fingerprint=%s unique=%s",
                     _pairing_qr_state.rotation,
                     _pairing_qr_state.generation,
+                    _pairing_qr_state.cycle,
+                    _pairing_qr_state.fingerprint,
+                    _pairing_qr_state.snapshot()["unique_qrs"],
                 )
             except Exception as exc:
                 _pairing_qr_image_data_uri = None
                 log.warning("PAIRING_QR_RENDER failed: %s", type(exc).__name__)
+        elif action == "duplicate":
+            log.debug(
+                "PAIRING_QR_DUPLICATE ignored rotation=%s generation=%s",
+                _pairing_qr_state.rotation,
+                _pairing_qr_state.generation,
+            )
         elif action == "restart":
             _pairing_qr_image_data_uri = None
             restart = True
             log.warning(
-                "PAIRING_QR_ROTATIONS_EXHAUSTED count=6 generation=%s; restarting login cycle",
+                "PAIRING_QR_ROTATIONS_EXHAUSTED count=%s generation=%s; restarting login cycle",
+                _pairing_qr_state.rotation,
                 _pairing_qr_state.generation,
             )
 
@@ -634,7 +645,7 @@ input{width:100%;padding:14px;border-radius:10px;border:1px solid #435273;backgr
 button{border:0;border-radius:10px;padding:13px 16px;background:#29b56f;color:#061b11;font-weight:750;font-size:15px;cursor:pointer;margin-top:14px;width:100%}
 button:disabled{opacity:.55;cursor:wait}.qr-wrap{display:grid;place-items:center;background:#fff;border-radius:16px;padding:14px;margin:18px auto;min-height:270px;width:min(100%,300px)}
 #qr{display:block;width:100%;height:auto;image-rendering:pixelated}#qr[hidden]{display:none}
-.status{font-size:14px;min-height:42px}.note{font-size:12px;color:#90a0bc}.success{color:#9df0bd}.error{color:#ffb6b6}.rotation{font-weight:750;color:#dce7ff}
+.status{font-size:14px;min-height:42px}.note{font-size:12px;color:#90a0bc}.success{color:#9df0bd}.error{color:#ffb6b6}.rotation{font-weight:750;color:#dce7ff}.fingerprint{font-size:12px;color:#91a5c5;font-family:ui-monospace,monospace;margin-top:-8px}
 </style>
 </head>
 <body><main>
@@ -648,6 +659,7 @@ button:disabled{opacity:.55;cursor:wait}.qr-wrap{display:grid;place-items:center
 <div id="live" hidden>
 <div class="rotation" id="rotation">Preparing QR rotation…</div>
 <div class="qr-wrap"><img id="qr" alt="Live WhatsApp linking QR code" hidden></div>
+<div class="fingerprint" id="fingerprint">Waiting for first QR image</div>
 <p class="status" id="status" role="status">Waiting for WhatsApp to issue a QR…</p>
 <p class="note">On your phone: WhatsApp → Linked devices → Link a device, then scan this QR. The QR refreshes automatically. Six unscanned rotations trigger a fresh pairing cycle.</p>
 </div>
@@ -658,6 +670,7 @@ const form=document.getElementById('pairForm'), start=document.getElementById('s
 const message=document.getElementById('message'), live=document.getElementById('live');
 const qr=document.getElementById('qr'), statusEl=document.getElementById('status');
 const rotationEl=document.getElementById('rotation');
+const fingerprintEl=document.getElementById('fingerprint');
 let token='', lastGeneration=0, pollTimer=null, busy=false, stopped=false;
 async function poll(){
  if(busy||stopped)return; busy=true;
@@ -671,15 +684,28 @@ async function poll(){
    message.textContent='Account detected successfully. You can close this page.';message.className='note success';return;
   }
   if(data.status==='qr'){
-   if(data.image&&data.generation!==lastGeneration){qr.src=data.image;qr.hidden=false;lastGeneration=data.generation;}
-   rotationEl.textContent='Live QR '+data.rotation+' / 6';
-   statusEl.textContent='Scan this QR with the WhatsApp account you want to link. It will refresh automatically.';
+   if(data.generation!==lastGeneration){
+    if(data.image){
+     qr.onload=()=>{fingerprintEl.textContent='QR image verified • '+data.fingerprint+' • '+new Date().toLocaleTimeString();};
+     qr.onerror=()=>{statusEl.textContent='The new QR image failed to render. Waiting for the next QR update.';statusEl.className='status error';};
+     qr.src=data.image;qr.hidden=false;lastGeneration=data.generation;
+    }else{
+     statusEl.textContent='A new QR was issued, waiting for its image payload…';statusEl.className='status';
+    }
+   }
+   rotationEl.textContent='Cycle '+data.cycle+' • QR '+data.rotation+' / 6';
+   if(data.fingerprint&&!fingerprintEl.textContent.startsWith('QR image verified • '+data.fingerprint)){
+    fingerprintEl.textContent='QR payload • '+data.fingerprint;
+   }
+   statusEl.textContent='Scan this QR with the WhatsApp account you want to link. Each QR replacement is versioned and verified on screen.';
    statusEl.className='status success';
   }else if(data.status==='restarting'){
-   qr.hidden=true;rotationEl.textContent='Refreshing pairing cycle';
-   statusEl.textContent='Six QR rotations expired without a scan. Mojo is restarting the login cycle automatically.';
+   qr.hidden=true;rotationEl.textContent='Cycle '+data.cycle+' • restarting pairing';
+   fingerprintEl.textContent='Last QR expired • '+(data.fingerprint||'');
+   statusEl.textContent='WhatsApp reported '+(data.restart_reason||'login timeout')+'. Mojo is restarting the QR cycle automatically.';
   }else{
-   qr.hidden=true;rotationEl.textContent='Waiting for QR';
+   qr.hidden=true;rotationEl.textContent='Cycle '+(data.cycle||1)+' • waiting for QR';
+   fingerprintEl.textContent='Waiting for a new, unique QR payload';
    statusEl.textContent='Waiting for WhatsApp to issue the next live QR…';
   }
  }catch(err){
@@ -762,8 +788,12 @@ form.addEventListener('submit',async(e)=>{
                 "ok": True,
                 "status": state["status"],
                 "generation": state["generation"],
+                "cycle": state["cycle"],
                 "rotation": state["rotation"],
                 "rotation_limit": state["max_rotations"],
+                "fingerprint": state["fingerprint"],
+                "unique_qrs": state["unique_qrs"],
+                "restart_reason": state["restart_reason"],
                 "image": image,
             }
             self._send_json(200, response)
@@ -3345,6 +3375,35 @@ def _session_owner_alert(text: str, key: str, cooldown_s: int = 900):
         log.warning("Could not queue owner alert %s: %s", key, type(exc).__name__)
 
 
+@client.event(PairStatusEv)
+def on_pair_status(client: NewClient, event: PairStatusEv):
+    """Handle the native WhatsApp pairing result, including QR login timeout."""
+    global _pairing_qr_image_data_uri
+    try:
+        status = int(getattr(event, "Status", 0) or 0)
+        if status == PairStatusEv.SUCCESS:
+            log.info("PAIRING_STATUS_SUCCESS; waiting for ConnectedEv identity confirmation")
+            return
+        if status != PairStatusEv.ERROR:
+            return
+
+        detail = str(getattr(event, "Error", "") or "pairing rejected")[:120]
+        log.warning(
+            "PAIRING_STATUS_ERROR detail=%s rotations=%s/%s cycle=%s",
+            detail,
+            _pairing_qr_state.rotation,
+            _pairing_qr_state.max_rotations,
+            _pairing_qr_state.cycle,
+        )
+        if not _session_connected_once and FORCE_NEW_WA_SESSION and WA_PAIRING_TOKEN:
+            with _pairing_lock:
+                _pairing_qr_image_data_uri = None
+                _pairing_qr_state.request_restart("whatsapp_login_timeout")
+            _request_pairing_qr_cycle_restart(client)
+    except Exception as exc:
+        log.warning("PAIRING_STATUS_HANDLER failed: %s", type(exc).__name__)
+
+
 @client.event(ConnectedEv)
 def on_connected(client: NewClient, event: ConnectedEv):
     """On each successful login/reconnect, identify the account before backup."""
@@ -4480,12 +4539,14 @@ if __name__ == "__main__":
         # expired unscanned. Stop/reconnect creates a new WhatsApp login handshake.
         with _pairing_lock:
             exhausted = _pairing_qr_state.restart_requested
+            restart_reason = _pairing_qr_state.restart_reason
             _pairing_qr_state.reset_cycle()
             _pairing_qr_image_data_uri = None
             _pairing_qr_restart_worker_active = False
         log.info(
-            "PAIRING_QR_CYCLE_RESTART complete reason=%s; next cycle begins",
-            "six_unscanned" if exhausted else "login_socket_ended",
+            "PAIRING_QR_CYCLE_RESTART complete reason=%s; next cycle=%s begins",
+            restart_reason or ("six_unscanned" if exhausted else "login_socket_ended"),
+            _pairing_qr_state.cycle,
         )
         time.sleep(retry_delay)
         retry_delay = min(retry_delay * 2, 20)
