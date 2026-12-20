@@ -276,6 +276,9 @@ _session_backup_worker_active = False
 _session_connected_once = False
 _session_invalidated = False
 _session_identity_verified = False
+# Once WhatsApp replaces this process's stream, it is no longer the session owner.
+# Never let a draining Render instance race the new owner for the shared backup keys.
+_session_upload_suspended = False
 _session_restore_source = "not_attempted"
 
 
@@ -353,6 +356,8 @@ def _download_session_from_bucket():
 
 def _upload_session_to_bucket(force: bool = False) -> dict:
     """Create a consistent SQLite snapshot and verify the Supabase object after upload."""
+    if _session_upload_suspended:
+        return {"ok": False, "skipped": True, "reason": "stream_replaced"}
     if IS_LOCAL_MODE:
         return {"ok": False, "skipped": True, "reason": "local_mode"}
     if _session_invalidated:
@@ -427,7 +432,7 @@ def _upload_session_to_bucket(force: bool = False) -> dict:
 def _queue_session_backup(reason: str = "connected"):
     """Run the first/after-reconnect snapshot off the Neonize event thread."""
     global _session_backup_worker_active
-    if IS_LOCAL_MODE or _session_invalidated:
+    if IS_LOCAL_MODE or _session_invalidated or _session_upload_suspended:
         return False
     with _session_backup_worker_lock:
         if _session_backup_worker_active:
@@ -536,6 +541,7 @@ def get_session_upload_status() -> dict:
         "last_upload_error": _session_backup_state.get("last_error"),
         "connected_once": _session_connected_once,
         "whatsapp_logged_out": _session_invalidated,
+        "upload_suspended": _session_upload_suspended,
         "restore_source": _session_restore_source,
         "allow_new_session": ALLOW_NEW_WA_SESSION,
         "force_new_session": FORCE_NEW_WA_SESSION,
@@ -3487,8 +3493,10 @@ def on_connect_failure(client: NewClient, event: ConnectFailureEv):
 
 @client.event(StreamReplacedEv)
 def on_stream_replaced(client: NewClient, event: StreamReplacedEv):
+    global _session_upload_suspended
     detail = _event_detail(event)
-    log.error("WhatsApp StreamReplacedEv: %s", detail)
+    _session_upload_suspended = True
+    log.error("WhatsApp StreamReplacedEv: %s; session uploads suspended for this process", detail)
     _session_owner_alert(
         "⚠️ WhatsApp replaced Mojo's active connection. This can happen when the same "
         "linked session is started elsewhere or the stream is superseded. Check Linked Devices "

@@ -37,6 +37,7 @@ class FakeBucket:
         self.objects: dict[str, bytes] = {}
         self.fail_download: set[str] = set()
         self.uploads: list[str] = []
+        self.upload_options: dict[str, dict] = {}
 
     def download(self, name: str) -> bytes:
         if name in self.fail_download:
@@ -51,6 +52,7 @@ class FakeBucket:
         with open(file, "rb") as source:
             self.objects[path] = source.read()
         self.uploads.append(path)
+        self.upload_options[path] = dict(file_options)
 
 
 class FakeStorage:
@@ -246,6 +248,8 @@ class SessionStoreTests(unittest.TestCase):
 
         self.assertTrue(result["verified"])
         self.assertTrue(result["rotated_previous"])
+        self.assertEqual(self.storage.bucket.upload_options["whatsapp_session.db"]["cache-control"], "0")
+        self.assertEqual(self.storage.bucket.upload_options["whatsapp_session.db.previous"]["cache-control"], "0")
         self.assertEqual(
             self.storage.bucket.objects["whatsapp_session.db.previous"],
             self.bytes_of(old),

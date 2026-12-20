@@ -406,6 +406,7 @@ def _upload_bytes(
             file=str(temp_path),
             file_options={
                 "content-type": "application/octet-stream",
+                "cache-control": "0",
                 "upsert": "true",
             },
         )
@@ -478,6 +479,7 @@ def backup_session_to_storage(
             file=str(snapshot),
             file_options={
                 "content-type": "application/octet-stream",
+                "cache-control": "0",
                 "upsert": "true",
             },
         )
