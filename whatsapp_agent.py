@@ -140,6 +140,11 @@ SESSION_UPLOAD_INTERVAL_SEC = int(os.environ.get("SESSION_UPLOAD_SEC", "300"))
 ALLOW_NEW_WA_SESSION = (os.environ.get("ALLOW_NEW_WA_SESSION") or "0").strip().lower() in (
     "1", "true", "yes", "on"
 )
+# Explicitly quarantine a still-readable but server-revoked session and request a
+# fresh QR pairing. Leave this OFF normally; turn it off after the new pair is backed up.
+FORCE_NEW_WA_SESSION = (os.environ.get("FORCE_NEW_WA_SESSION") or "0").strip().lower() in (
+    "1", "true", "yes", "on"
+)
 
 # Set once at startup by get_session_path(). True = laptop/dev → never touch the
 # shared production session bucket.
@@ -314,6 +319,15 @@ def _queue_session_backup(reason: str = "connected"):
             result = _upload_session_to_bucket(force=True)
             if result.get("ok"):
                 log.info("SESSION_BACKUP connected-trigger reason=%s skipped=%s", reason, result.get("skipped"))
+                if FORCE_NEW_WA_SESSION and not result.get("skipped"):
+                    _session_owner_alert(
+                        "✅ Mojo's new WhatsApp linked-device session has been backed up and "
+                        "verified in Supabase. Now set FORCE_NEW_WA_SESSION=0 (or remove it) "
+                        "in Render and allow the service to redeploy; otherwise the next restart "
+                        "will intentionally request another fresh QR.",
+                        key="wa-new-session-backed-up",
+                        cooldown_s=86400,
+                    )
         except Exception:
             log.exception("[SESSION] Connected-trigger backup worker failed")
         finally:
@@ -338,6 +352,15 @@ def get_session_path():
 
     if _is_cloud_host():
         IS_LOCAL_MODE = False
+        if FORCE_NEW_WA_SESSION:
+            quarantined = session_store.prepare_fresh_session(LOCAL_SESSION_FILE)
+            _session_restore_source = "forced_new_pairing"
+            print(
+                "[SESSION] FORCE_NEW_WA_SESSION=1 — quarantined local session files "
+                f"({len(quarantined)}); Supabase primary/previous backups are preserved. "
+                "Waiting for a deliberate new QR pairing."
+            )
+            return LOCAL_SESSION_FILE
         if os.path.exists(LOCAL_SESSION_FILE):
             validation = session_store.inspect_session_database(LOCAL_SESSION_FILE)
             if validation["ok"]:
@@ -390,6 +413,7 @@ def get_session_upload_status() -> dict:
         "whatsapp_logged_out": _session_invalidated,
         "restore_source": _session_restore_source,
         "allow_new_session": ALLOW_NEW_WA_SESSION,
+        "force_new_session": FORCE_NEW_WA_SESSION,
         "interval_sec": SESSION_UPLOAD_INTERVAL_SEC,
         "bucket": f"{SESSION_BUCKET}/{SESSION_OBJECT} (+ {SESSION_PREVIOUS_OBJECT})",
     }

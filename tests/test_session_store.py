@@ -162,6 +162,23 @@ class SessionStoreTests(unittest.TestCase):
             S.restore_session_from_storage(self.storage, "wa-sessions", target)
         self.assertFalse(target.exists())
 
+    def test_explicit_fresh_pair_quarantines_local_db_and_all_sidecars(self):
+        target = self.db("whatsapp_session.db")
+        sidecars = [
+            Path(str(target) + "-wal"),
+            Path(str(target) + "-shm"),
+            Path(str(target) + "-journal"),
+        ]
+        for sidecar in sidecars:
+            sidecar.write_bytes(b"sidecar")
+
+        moved = S.prepare_fresh_session(target)
+
+        self.assertEqual(len(moved), 4)
+        self.assertFalse(target.exists())
+        self.assertTrue(all(not sidecar.exists() for sidecar in sidecars))
+        self.assertTrue(all(Path(name).exists() for name in moved))
+
     def test_new_pairing_requires_explicit_opt_in(self):
         target = self.root / "whatsapp_session.db"
         result = S.restore_session_from_storage(

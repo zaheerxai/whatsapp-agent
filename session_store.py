@@ -212,12 +212,26 @@ def _quarantine_existing_session(target: Path) -> list[str]:
         target,
         Path(str(target) + "-wal"),
         Path(str(target) + "-shm"),
+        Path(str(target) + "-journal"),
     ):
         if candidate.exists():
             quarantined = candidate.with_name(candidate.name + f".quarantined-{stamp}")
             os.replace(candidate, quarantined)
             moved.append(str(quarantined))
     return moved
+
+
+def prepare_fresh_session(
+    target_path: str | os.PathLike[str],
+) -> list[str]:
+    """Quarantine the local SQLite DB and sidecars for an explicitly requested re-pair.
+
+    Remote primary/previous backups are deliberately untouched. The new pair is
+    only promoted to the primary backup after ConnectedEv and a verified upload.
+    """
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return _quarantine_existing_session(target)
 
 
 def _install_valid_snapshot(snapshot: Path, target: Path) -> dict[str, Any]:
