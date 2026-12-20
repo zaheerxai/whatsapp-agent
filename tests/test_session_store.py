@@ -46,8 +46,10 @@ class FakeBucket:
         return self.objects[name]
 
     def upload(self, *, path: str, file, file_options: dict):
+        # Mirror storage3's synchronous client: it opens the supplied filesystem path.
         assert file_options.get("upsert") == "true"
-        self.objects[path] = file.read()
+        with open(file, "rb") as source:
+            self.objects[path] = source.read()
         self.uploads.append(path)
 
 

@@ -8,7 +8,6 @@ object in Supabase Storage, and verify the object after upload.
 from __future__ import annotations
 
 import hashlib
-import io
 import os
 import sqlite3
 import tempfile
@@ -393,15 +392,28 @@ def restore_session_from_storage(
     )
 
 
-def _upload_bytes(bucket_api: Any, object_name: str, payload: bytes) -> None:
-    bucket_api.upload(
-        path=object_name,
-        file=io.BytesIO(payload),
-        file_options={
-            "content-type": "application/octet-stream",
-            "upsert": "true",
-        },
-    )
+def _upload_bytes(
+    bucket_api: Any,
+    object_name: str,
+    payload: bytes,
+    directory: Path,
+) -> None:
+    """Upload bytes through a temporary path, as required by storage3's sync API."""
+    temp_path = _write_temp_bytes(payload, directory)
+    try:
+        bucket_api.upload(
+            path=object_name,
+            file=str(temp_path),
+            file_options={
+                "content-type": "application/octet-stream",
+                "upsert": "true",
+            },
+        )
+    finally:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
 
 
 def backup_session_to_storage(
@@ -452,19 +464,23 @@ def backup_session_to_storage(
                     pass
 
             if current_validation["ok"]:
-                _upload_bytes(bucket_api, previous_object, current_payload)
+                _upload_bytes(
+                    bucket_api,
+                    previous_object,
+                    current_payload,
+                    snapshot.parent,
+                )
                 rotated_previous = True
             # If the primary is corrupt, leave the previous object untouched.
 
-        with open(snapshot, "rb") as source:
-            bucket_api.upload(
-                path=primary_object,
-                file=source,
-                file_options={
-                    "content-type": "application/octet-stream",
-                    "upsert": "true",
-                },
-            )
+        bucket_api.upload(
+            path=primary_object,
+            file=str(snapshot),
+            file_options={
+                "content-type": "application/octet-stream",
+                "upsert": "true",
+            },
+        )
 
         # Read back the exact object that will be used at the next boot. Verify both
         # the SQLite device record and the byte fingerprint, not just HTTP success.
