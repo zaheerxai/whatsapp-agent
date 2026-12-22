@@ -40,7 +40,8 @@ if [[ -n "${TS_AUTHKEY:-}" ]]; then
 
     if [[ -S "$TS_SOCKET" ]]; then
       if "$TS_BIN" --socket="$TS_SOCKET" up \
-        --auth-key="$TS_AUTHKEY" \
+        --auth-key="${TS_AUTHKEY}?ephemeral=true&preauthorized=true" \
+        --advertise-tags=tag:mojo-render \
         --hostname=mojo-agent-render \
         --accept-dns=false \
         --accept-routes=false \
