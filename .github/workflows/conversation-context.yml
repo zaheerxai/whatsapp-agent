@@ -1,0 +1,29 @@
+name: Conversation context regression
+on:
+  push:
+    branches: [main]
+    paths:
+      - "agent_loop.py"
+      - "conversation_context.py"
+      - "tests/test_conversation_context.py"
+      - ".github/workflows/conversation-context.yml"
+  pull_request:
+    paths:
+      - "agent_loop.py"
+      - "conversation_context.py"
+      - "tests/test_conversation_context.py"
+      - ".github/workflows/conversation-context.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  context-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run conversation context regression tests
+        run: python tests/test_conversation_context.py
