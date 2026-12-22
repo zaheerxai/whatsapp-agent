@@ -804,6 +804,70 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "hermes_task",
+            "description": (
+                "Owner-only delegation to Hermes as an optional specialist, never a replacement "
+                "for Mojo. Use only for explicit or genuinely long-running multi-step work when "
+                "the relevant Hermes capability is enabled. Check hermes_capabilities when unsure; "
+                "do not assume terminal, file, browser, coding or delegation tools exist. Actions: "
+                "start (requires task), status (requires run_id), stop (requires run_id). Routine "
+                "questions stay with Mojo's existing Groq/Gemini tools. Private owner chat only."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "status", "stop"], "default": "start"},
+                    "task": {"type": "string", "description": "Self-contained task for Hermes (start only)."},
+                    "run_id": {"type": "string", "description": "Run ID returned by a previous start action."}
+                },
+                "required": ["action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "hermes_capabilities",
+            "description": (
+                "Owner-only, read-only discovery of the Hermes API's actually enabled features, "
+                "toolsets and available skills. Use this before claiming Hermes can code, browse "
+                "interactively, delegate or schedule in the current deployment."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "hermes_schedule",
+            "description": (
+                "Owner-only management of Hermes autonomous scheduled jobs. This requires "
+                "the Hermes API jobs_admin capability to be enabled; the tool checks that "
+                "capability before acting. Use only when the owner explicitly asks to "
+                "schedule/automate a task, not for ordinary personal reminders (use Mojo "
+                "reminders for those). Actions: list, create (name + task + schedule), status, "
+                "pause, resume, run, remove. Schedules accept forms such as "
+                "'in 30m', 'every 2h', 'weekdays at 9am', or a 5-field cron expression. "
+                "Times use Asia/Karachi. Created jobs currently deliver locally to Hermes, not "
+                "automatically to WhatsApp."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "create", "status", "pause", "resume", "run", "remove"], "default": "list"},
+                    "name": {"type": "string", "description": "Name for a new scheduled job (create)."},
+                    "task": {"type": "string", "description": "Self-contained scheduled task prompt (create)."},
+                    "schedule": {"type": "string", "description": "Schedule expression (create)."},
+                    "repeat": {"type": "integer", "description": "Optional number of runs, 1-1000 (create)."},
+                    "job_id": {"type": "string", "description": "Job ID returned by list/create (all actions except list/create)."}
+                },
+                "required": ["action"]
+            }
+        }
+    },
 ]
 
 
@@ -3126,6 +3190,62 @@ def _is_owner(ctx: dict) -> bool:
     )
 
 
+def _hermes_private_owner(ctx: dict) -> bool:
+    if not _is_owner(ctx):
+        return False
+    chat_id = str((ctx or {}).get("chat_id") or "").strip().lower()
+    # Require an actual 1:1 WhatsApp JID; missing/unknown chat context fails closed.
+    private_jid = chat_id.endswith("@s.whatsapp.net") or chat_id.endswith("@lid")
+    return (
+        private_jid
+        and not bool((ctx or {}).get("is_group"))
+        and "@g.us" not in chat_id
+        and chat_id != "status@broadcast"
+    )
+
+
+def _tool_hermes_task(args: dict, ctx: dict) -> str:
+    if not _hermes_private_owner(ctx):
+        return "Permission denied: Hermes execution is owner-only and private-chat-only."
+    try:
+        import hermes_bridge
+        return hermes_bridge.handle_task(args or {}, str((ctx or {}).get("chat_id") or ""))
+    except Exception as e:
+        import hermes_bridge
+        if isinstance(e, hermes_bridge.HermesBridgeError):
+            return str(e)
+        print(f"[hermes_bridge] task error: {type(e).__name__}")
+        return "Hermes task could not be completed due to an internal bridge error."
+
+
+def _tool_hermes_capabilities(args: dict, ctx: dict) -> str:
+    if not _hermes_private_owner(ctx):
+        return "Permission denied: Hermes capability discovery is owner-only and private-chat-only."
+    try:
+        import hermes_bridge
+        return hermes_bridge.handle_capabilities()
+    except Exception as e:
+        import hermes_bridge
+        if isinstance(e, hermes_bridge.HermesBridgeError):
+            return str(e)
+        print(f"[hermes_bridge] capabilities error: {type(e).__name__}")
+        return "Hermes capability discovery failed due to an internal bridge error."
+
+
+def _tool_hermes_schedule(args: dict, ctx: dict) -> str:
+    if not _hermes_private_owner(ctx):
+        return "Permission denied: Hermes scheduling is owner-only and private-chat-only."
+    try:
+        import hermes_bridge
+        return hermes_bridge.handle_schedule(args or {})
+    except Exception as e:
+        import hermes_bridge
+        if isinstance(e, hermes_bridge.HermesBridgeError):
+            return str(e)
+        print(f"[hermes_bridge] schedule error: {type(e).__name__}")
+        return "Hermes scheduling failed due to an internal bridge error."
+
+
 def _try_supadata(url: str, language: str, with_timestamps: bool, privileged: bool = False,
                   allow_generate: bool = True, only_generate: bool = False) -> Optional[str]:
     """
@@ -4910,17 +5030,23 @@ TOOL_EXECUTORS: Dict[str, Callable[[dict, dict], str]] = {
     "link_preview": _tool_link_preview,
     "draft_email": _tool_draft_email,
     "send_email": _tool_send_email,
+    "hermes_task": _tool_hermes_task,
+    "hermes_capabilities": _tool_hermes_capabilities,
+    "hermes_schedule": _tool_hermes_schedule,
 }
 
 
 # Tools that already enforce OWNER_SENDER_ID inside the executor.
-# Owner may use these from any chat even if the group tool flag is OFF.
+# Owner may use these from any chat even if the chat tool flag is OFF.
 _OWNER_GATED_TOOLS = frozenset({
     "note_down",
     "python_exec",
     "send_message_to",
     "draft_email",
     "send_email",
+    "hermes_task",
+    "hermes_capabilities",
+    "hermes_schedule",
 })
 
 

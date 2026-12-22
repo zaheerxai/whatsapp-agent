@@ -4,8 +4,8 @@ services:
     runtime: python
     plan: free
     region: singapore
-    buildCommand: pip install -r requirements.txt
-    startCommand: python whatsapp_agent.py
+    buildCommand: pip install -r requirements.txt && bash scripts/install_tailscale.sh
+    startCommand: bash scripts/start_render.sh
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
@@ -20,7 +20,13 @@ services:
         sync: false
       - key: OWNER_SENDER_ID
         sync: false
-      - key: DIAG_TOKEN   # enables GET /diag?token=... (logs + stacks + restart) when WhatsApp is wedged
+      - key: DIAG_TOKEN
         sync: false
       - key: RENDER_EXTERNAL_URL
+        sync: false
+      - key: HERMES_API_URL
+        value: "http://100.80.133.52:8642"
+      - key: HERMES_API_KEY
+        sync: false
+      - key: TS_AUTHKEY
         sync: false

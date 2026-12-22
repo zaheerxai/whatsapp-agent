@@ -52,6 +52,9 @@ KNOWN_TOOLS = [
     "image_describe",    # vision caption; no OneDrive write
     "draft_email",       # owner-only at executor — job apply / outbound mail
     "send_email",        # owner-only at executor — sends confirmed draft via Gmail
+    "hermes_task",         # owner-only, private-chat-only specialist execution
+    "hermes_capabilities", # owner-only, read-only Hermes capability discovery
+    "hermes_schedule",     # owner-only autonomous Hermes jobs
 ]
 
 OWNER_ONLY_TOOLS = frozenset({
@@ -60,6 +63,9 @@ OWNER_ONLY_TOOLS = frozenset({
     "note_down",
     "draft_email",
     "send_email",
+    "hermes_task",
+    "hermes_capabilities",
+    "hermes_schedule",
 })
 
 def _tool_flag_key(tool_name: str) -> str:
