@@ -17,14 +17,22 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-if [[ -n "${TS_AUTHKEY:-}" ]]; then
+# Prefer the long-lived Tailscale OAuth client secret. The CLI uses it to
+# obtain a short-lived API token and mint a fresh tagged ephemeral auth key.
+# TS_AUTHKEY remains as a temporary backwards-compatible fallback.
+TS_OAUTH_SECRET="${TS_OAUTH_CLIENT_SECRET:-}"
+if [[ -z "$TS_OAUTH_SECRET" && -n "${TS_AUTHKEY:-}" ]]; then
+  TS_OAUTH_SECRET="$TS_AUTHKEY"
+fi
+
+if [[ -n "$TS_OAUTH_SECRET" ]]; then
   TS_BIN="$ROOT_DIR/.render-tools/tailscale"
   TSD_BIN="$ROOT_DIR/.render-tools/tailscaled"
   TS_SOCKET="/tmp/mojo-tailscaled.sock"
 
   if [[ -x "$TS_BIN" && -x "$TSD_BIN" ]]; then
     # Userspace mode needs no /dev/net/tun or privileged container access.
-    # State is memory-only and the auth key must create an ephemeral node.
+    # State is memory-only; each Render instance gets its own ephemeral node.
     "$TSD_BIN" \
       --tun=userspace-networking \
       --state=mem: \
@@ -40,13 +48,13 @@ if [[ -n "${TS_AUTHKEY:-}" ]]; then
 
     if [[ -S "$TS_SOCKET" ]]; then
       if "$TS_BIN" --socket="$TS_SOCKET" up \
-        --auth-key="${TS_AUTHKEY}?ephemeral=true&preauthorized=true" \
+        --auth-key="${TS_OAUTH_SECRET}?ephemeral=true&preauthorized=true" \
         --advertise-tags=tag:mojo-render \
         --hostname=mojo-agent-render \
         --accept-dns=false \
         --accept-routes=false \
         --ssh=false; then
-        unset TS_AUTHKEY
+        unset TS_OAUTH_CLIENT_SECRET TS_AUTHKEY TS_OAUTH_SECRET
 
         ROUTE_OK="false"
         if [[ -n "${HERMES_API_URL:-}" ]]; then
@@ -62,24 +70,24 @@ if [[ -n "${TS_AUTHKEY:-}" ]]; then
         fi
         if [[ "$ROUTE_OK" == "true" ]]; then
           export HERMES_HTTP_PROXY_URL=http://127.0.0.1:1055
-          echo "[tailscale] Connected; Hermes private route health check passed."
+          echo "[tailscale] Connected with OAuth; Hermes private route health check passed."
         else
           echo "[tailscale] Tailnet login succeeded, but Hermes route check failed; Hermes stays unavailable." >&2
         fi
       else
-        unset TS_AUTHKEY
-        echo "[tailscale] Login failed; Mojo will start without the optional Hermes extension." >&2
+        unset TS_OAUTH_CLIENT_SECRET TS_AUTHKEY TS_OAUTH_SECRET
+        echo "[tailscale] OAuth login failed; Mojo will start without the optional Hermes extension." >&2
       fi
     else
-      unset TS_AUTHKEY
+      unset TS_OAUTH_CLIENT_SECRET TS_AUTHKEY TS_OAUTH_SECRET
       echo "[tailscale] Daemon socket did not appear; Mojo will start without Hermes connectivity." >&2
     fi
   else
-    unset TS_AUTHKEY
+    unset TS_OAUTH_CLIENT_SECRET TS_AUTHKEY TS_OAUTH_SECRET
     echo "[tailscale] Binaries missing; Mojo will start without Hermes connectivity." >&2
   fi
 else
-  echo "[tailscale] TS_AUTHKEY is not configured; Mojo will start with Hermes disconnected." >&2
+  echo "[tailscale] TS_OAUTH_CLIENT_SECRET is not configured; Mojo will start with Hermes disconnected." >&2
 fi
 
 # Hermes is optional: a failed private route must never take down Mojo's core bot.

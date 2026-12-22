@@ -28,5 +28,5 @@ services:
         value: "http://100.80.133.52:8642"
       - key: HERMES_API_KEY
         sync: false
-      - key: TS_AUTHKEY
+      - key: TS_OAUTH_CLIENT_SECRET
         sync: false
