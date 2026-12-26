@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from whatsapp_identity import (
     build_session_object_names,
     extract_bot_identities,
+    is_message_from_bot_account,
     normalize_phone_number,
 )
 
@@ -48,6 +49,64 @@ class WhatsAppIdentityTests(unittest.TestCase):
         self.assertEqual(
             extract_bot_identities(device),
             {"phone_number": "14155550123", "lid": "9988776655443322"},
+        )
+
+
+    def test_ignores_own_lid_sender_when_is_from_me_is_false(self):
+        info = SimpleNamespace(
+            IsFromMe=False,
+            MessageSource=SimpleNamespace(
+                Sender=SimpleNamespace(User="73109738680505:12", Server="lid"),
+                SenderAlt=None,
+            ),
+        )
+        self.assertEqual(
+            is_message_from_bot_account(info, "923035898936", "73109738680505"),
+            (True, "Sender:lid"),
+        )
+
+    def test_ignores_own_phone_sender_alt_even_when_sender_is_lid(self):
+        info = SimpleNamespace(
+            IsFromMe=False,
+            MessageSource=SimpleNamespace(
+                Sender=SimpleNamespace(User="9988776655443322", Server="lid"),
+                SenderAlt=SimpleNamespace(User="923035898936", Server="s.whatsapp.net"),
+            ),
+        )
+        self.assertEqual(
+            is_message_from_bot_account(info, "923035898936", "1122334455667788"),
+            (True, "SenderAlt:phone"),
+        )
+
+    def test_ignores_messages_marked_from_me(self):
+        info = SimpleNamespace(IsFromMe=True, MessageSource=None)
+        self.assertEqual(is_message_from_bot_account(info, "923035898936", "73109738680505"),
+                         (True, "IsFromMe"))
+
+    def test_does_not_ignore_another_users_lid_or_phone(self):
+        info = SimpleNamespace(
+            IsFromMe=False,
+            MessageSource=SimpleNamespace(
+                Sender=SimpleNamespace(User="1234567890123456", Server="lid"),
+                SenderAlt=SimpleNamespace(User="923001112233", Server="s.whatsapp.net"),
+            ),
+        )
+        self.assertEqual(
+            is_message_from_bot_account(info, "923035898936", "73109738680505"),
+            (False, ""),
+        )
+
+    def test_does_not_compare_recipient_chat_jid_as_sender(self):
+        info = SimpleNamespace(
+            IsFromMe=False,
+            MessageSource=SimpleNamespace(
+                Chat=SimpleNamespace(User="73109738680505", Server="lid"),
+                Sender=SimpleNamespace(User="1234567890123456", Server="lid"),
+            ),
+        )
+        self.assertEqual(
+            is_message_from_bot_account(info, "923035898936", "73109738680505"),
+            (False, ""),
         )
 
     def test_no_device_returns_empty_identity(self):

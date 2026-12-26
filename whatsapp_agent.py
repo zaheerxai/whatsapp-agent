@@ -12,7 +12,11 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
-from whatsapp_identity import build_session_object_names, extract_bot_identities
+from whatsapp_identity import (
+    build_session_object_names,
+    extract_bot_identities,
+    is_message_from_bot_account,
+)
 from whatsapp_pairing import QRRotationCycle
 
 # 1. LOAD CONFIGURATION FIRST
@@ -314,7 +318,17 @@ def _is_cloud_host() -> bool:
 PRESENCE_KEEPALIVE_HOURS = float(os.environ.get("PRESENCE_KEEPALIVE_HOURS", "6"))
 _presence_keepalive_started = False
 _presence_keepalive_lock = threading.Lock()
-_last_presence_sent_at = None  # unix ts of last successful send_presence
+_presence_state_lock = threading.Lock()
+_presence_keepalive_thread = None
+_presence_keepalive_interval_sec = 0
+_presence_next_tick_at = None
+_presence_last_tick_at = None
+_last_presence_sent_at = None
+_presence_last_attempt_at = None
+_presence_success_count = 0
+_presence_failure_count = 0
+_presence_skipped_disconnected = 0
+_presence_last_error = None
 
 
 def _session_file_stat():
@@ -958,14 +972,24 @@ def _send_presence_available(reason: str = "keepalive") -> bool:
 
     Returns True when Neonize accepts the send. Safe to call when disconnected.
     """
-    global _last_presence_sent_at
+    global _last_presence_sent_at, _presence_last_attempt_at
+    global _presence_success_count, _presence_failure_count, _presence_last_error
+    attempted_at = time.time()
+    with _presence_state_lock:
+        _presence_last_attempt_at = attempted_at
     try:
         client.send_presence(Presence.AVAILABLE)
-        _last_presence_sent_at = time.time()
+        with _presence_state_lock:
+            _last_presence_sent_at = time.time()
+            _presence_success_count += 1
+            _presence_last_error = None
         log.info("PRESENCE available sent (%s)", reason)
         print(f"[PRESENCE] available sent ({reason})")
         return True
     except Exception as e:
+        with _presence_state_lock:
+            _presence_failure_count += 1
+            _presence_last_error = type(e).__name__
         log.warning("PRESENCE send failed (%s): %s", reason, e)
         print(f"[PRESENCE] send failed ({reason}): {e}")
         return False
@@ -977,7 +1001,8 @@ def start_presence_keepalive(hours: float | None = None):
     Socket and presence traffic may reduce inactivity, but only WhatsApp controls
     whether a linked device remains authorized. Interval default 6h; 0 disables.
     """
-    global _presence_keepalive_started
+    global _presence_keepalive_started, _presence_keepalive_thread
+    global _presence_keepalive_interval_sec, _presence_next_tick_at
     if hours is None:
         hours = PRESENCE_KEEPALIVE_HOURS
     if hours <= 0:
@@ -988,40 +1013,65 @@ def start_presence_keepalive(hours: float | None = None):
     interval_sec = int(hours * 3600)
 
     with _presence_keepalive_lock:
-        if _presence_keepalive_started:
+        if _presence_keepalive_thread is not None and _presence_keepalive_thread.is_alive():
             return
         _presence_keepalive_started = True
+        with _presence_state_lock:
+            _presence_keepalive_interval_sec = interval_sec
+            _presence_next_tick_at = time.time() + interval_sec
 
-    def loop():
-        # First tick after one full interval; connect handler already sent once.
-        while True:
-            time.sleep(interval_sec)
-            try:
-                if getattr(client, "is_connected", False):
-                    _send_presence_available("periodic")
-                else:
-                    log.debug("PRESENCE skip — client not connected")
-            except Exception as e:
-                log.warning("PRESENCE loop error: %s", e)
+        def loop():
+            # First tick after one full interval; connect handler sends immediately.
+            while True:
+                time.sleep(interval_sec)
+                tick_at = time.time()
+                with _presence_state_lock:
+                    global _presence_last_tick_at, _presence_next_tick_at
+                    _presence_last_tick_at = tick_at
+                    _presence_next_tick_at = tick_at + interval_sec
+                try:
+                    if bool(getattr(client, "is_connected", False)):
+                        _send_presence_available("periodic")
+                    else:
+                        with _presence_state_lock:
+                            global _presence_skipped_disconnected
+                            _presence_skipped_disconnected += 1
+                        log.warning("PRESENCE periodic skipped: WhatsApp client is disconnected")
+                except Exception as e:
+                    log.warning("PRESENCE loop error: %s", type(e).__name__)
 
-    t = threading.Thread(target=loop, name="presence-keepalive", daemon=True)
-    t.start()
+        thread = threading.Thread(target=loop, name="presence-keepalive", daemon=True)
+        _presence_keepalive_thread = thread
+        thread.start()
+    log.info("PRESENCE keepalive thread started interval_hours=%.1f", hours)
     print(f"[PRESENCE] Keepalive started (every {hours}h / {interval_sec}s)")
 
 
 def get_presence_keepalive_status() -> dict:
-    """Status blob for /sessionstatus diagnostics."""
-    return {
-        "enabled": PRESENCE_KEEPALIVE_HOURS > 0,
-        "interval_hours": PRESENCE_KEEPALIVE_HOURS,
-        "started": _presence_keepalive_started,
-        "last_sent_at": _last_presence_sent_at,
-        "last_sent_ago_sec": (
-            round(time.time() - _last_presence_sent_at, 1)
-            if _last_presence_sent_at
-            else None
-        ),
-    }
+    """Secret-free timer, thread and delivery diagnostics for /sessionstatus."""
+    now = time.time()
+    with _presence_state_lock:
+        thread = _presence_keepalive_thread
+        next_tick = _presence_next_tick_at
+        last_tick = _presence_last_tick_at
+        last_sent = _last_presence_sent_at
+        last_attempt = _presence_last_attempt_at
+        result = {
+            "enabled": PRESENCE_KEEPALIVE_HOURS > 0,
+            "interval_hours": PRESENCE_KEEPALIVE_HOURS,
+            "started": _presence_keepalive_started,
+            "thread_alive": bool(thread and thread.is_alive()),
+            "next_tick_in_sec": max(0, int(next_tick - now)) if next_tick else None,
+            "last_tick_ago_sec": max(0, int(now - last_tick)) if last_tick else None,
+            "last_attempt_ago_sec": max(0, int(now - last_attempt)) if last_attempt else None,
+            "last_sent_at": last_sent,
+            "last_sent_ago_sec": max(0, round(now - last_sent, 1)) if last_sent else None,
+            "success_count": _presence_success_count,
+            "failure_count": _presence_failure_count,
+            "skipped_disconnected": _presence_skipped_disconnected,
+            "last_error": _presence_last_error,
+        }
+    return result
 
 
 # Trigger phrases that tell the bot to save something permanently into group_memory.
@@ -1266,6 +1316,29 @@ def learn_bot_lid_from_message(message, bot_pn):
                 log.info("IDENTITY learned BOT_LID from SenderAlt: %s", BOT_LID)
     except Exception:
         pass
+
+
+def _is_own_account_message(client, message) -> bool:
+    """Reject outgoing echoes from the linked account by both IsFromMe and PN/LID identity."""
+    info = getattr(message, "Info", None)
+    if not info:
+        return False
+
+    if not BOT_PN or not BOT_LID:
+        refresh_bot_identities(client)
+
+    is_own, matched_by = is_message_from_bot_account(info, BOT_PN, BOT_LID)
+    if not is_own:
+        return False
+
+    # Preserve the legacy LID-learning fallback for protobufs that mark own
+    # messages correctly but initially omit the LID from the Device record.
+    if matched_by in ("IsFromMe", "fromMe", "from_me"):
+        learn_bot_lid_from_message(message, BOT_PN)
+
+    log.info("SELF_MESSAGE_IGNORED matched_by=%s", matched_by or "unknown")
+    return True
+
 
 def is_bot_natively_mentioned(ctx, bot_pn, bot_lid) -> bool:
     """ONLY native WhatsApp @mention via contextInfo.mentionedJID."""
@@ -3558,6 +3631,13 @@ def _fast_admin_lane(client, message) -> bool:
 
 @client.event(MessageEv)
 def on_message(client: NewClient, message: MessageEv):
+    # Drop outgoing echoes before either the admin shortcut or the AI pipeline.
+    try:
+        if _is_own_account_message(client, message):
+            return
+    except Exception as e:
+        log.warning("SELF_MESSAGE_FILTER_ERROR: %s", type(e).__name__)
+
     # Instantly hand off the heavy lifting to a background thread — daemon=True so
     # a thread that's still mid-reply when the process is stopped doesn't hang it.
     try:
@@ -3730,18 +3810,8 @@ def process_message(client, message):
         resilience.report_incident("message handler crashed", e, stage="process_message")
 
 def _process_message_inner(client, message):
-    is_from_me = False
-    try:
-        if hasattr(message.Info, "IsFromMe"): is_from_me = message.Info.IsFromMe
-        elif hasattr(message.Info, "fromMe"): is_from_me = message.Info.fromMe
-        elif hasattr(message, "from_me"): is_from_me = message.from_me
-    except: pass
-    
-    # Learn bot LID from our own outbound traffic, then ignore the message
-    if is_from_me:
-        if not BOT_PN or not BOT_LID:
-            refresh_bot_identities(client)
-        learn_bot_lid_from_message(message, BOT_PN)
+    # Defensive second gate for callers that bypass the MessageEv dispatcher.
+    if _is_own_account_message(client, message):
         return
 
     # Broadcast/bulk sends

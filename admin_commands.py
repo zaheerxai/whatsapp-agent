@@ -683,17 +683,52 @@ def cmd_sessionstatus(args):
             pr = wa.get_presence_keepalive_status()
             ago = pr.get("last_sent_ago_sec")
             ago_s = f"{ago:.0f}s ago" if ago is not None else "never"
+            next_s = pr.get("next_tick_in_sec")
+            next_text = f"{next_s}s" if next_s is not None else "unknown"
+            attempt_s = pr.get("last_attempt_ago_sec")
+            attempt_text = f"{attempt_s}s ago" if attempt_s is not None else "never"
             lines.append(
                 f"Presence keepalive: "
                 f"{'ON' if pr.get('enabled') else 'OFF'} "
                 f"every {pr.get('interval_hours')}h | "
-                f"started={pr.get('started')} | last={ago_s}"
+                f"started={pr.get('started')} thread_alive={pr.get('thread_alive')} | "
+                f"last={ago_s} next_in={next_text} | "
+                f"last_attempt={attempt_text} ok={pr.get('success_count')} "
+                f"failed={pr.get('failure_count')} offline_skips={pr.get('skipped_disconnected')}"
             )
+            if pr.get("last_error"):
+                lines.append(f"Presence last error: {pr.get('last_error')}")
         except Exception as _pe:
             lines.append(f"Presence keepalive: (status error: {_pe})")
         return "\n".join(lines)
     except Exception as e:
         return f"sessionstatus failed: {e}"
+
+
+@command(
+    "presencecheck",
+    "Usage: /presencecheck — send one Presence.AVAILABLE update now and report whether Neonize accepted it.",
+)
+def cmd_presencecheck(args):
+    try:
+        import whatsapp_agent as wa
+        if not wa.client.is_connected:
+            return "⚠️ WhatsApp is currently disconnected; presence was not sent."
+        ok = wa._send_presence_available("admin-check")
+        st = wa.get_presence_keepalive_status()
+        if not ok:
+            return (
+                "❌ Presence update failed. "
+                f"Successful={st.get('success_count')} failed={st.get('failure_count')} "
+                f"last_error={st.get('last_error') or 'unknown'}. Check Render logs."
+            )
+        return (
+            "✅ WhatsApp accepted Presence.AVAILABLE. "
+            f"Successful sends this process={st.get('success_count')}; "
+            "this verifies the send path, not WhatsApp's private 30-day expiry counter."
+        )
+    except Exception as e:
+        return f"Presence check failed: {type(e).__name__}: {e}"
 
 
 @command(

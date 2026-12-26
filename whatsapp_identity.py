@@ -39,6 +39,62 @@ def normalize_phone_number(value: Any) -> str:
     return digits if 7 <= len(digits) <= 15 else ""
 
 
+def is_message_from_bot_account(
+    info: Any,
+    phone_number: Any = "",
+    lid: Any = "",
+) -> tuple[bool, str]:
+    """Detect an outgoing echo even when Neonize's IsFromMe flag is false.
+
+    WhatsApp may address the same linked account by PN or LID. Compare both
+    Sender and SenderAlt with the connected account identity. Never compare the
+    chat JID: a message sent by this account to another person has that person's
+    JID as Chat, not Sender.
+    """
+    if info is None:
+        return False, ""
+
+    for flag_name in ("IsFromMe", "fromMe", "from_me"):
+        try:
+            if bool(getattr(info, flag_name, False)):
+                return True, flag_name
+        except Exception:
+            continue
+
+    source = getattr(info, "MessageSource", None)
+    if source is None:
+        source = getattr(info, "message_source", None)
+    if source is None:
+        return False, ""
+
+    own_phone = normalize_phone_number(phone_number)
+    own_lid = _user_part(lid)
+    if not own_phone and not own_lid:
+        return False, ""
+
+    for field_name in ("Sender", "SenderAlt", "sender", "sender_alt"):
+        try:
+            candidate = getattr(source, field_name, None)
+        except Exception:
+            candidate = None
+        user = _user_part(candidate)
+        server = _server_part(candidate)
+        if not user:
+            continue
+
+        if server == "lid" and own_lid and user == own_lid:
+            return True, f"{field_name}:lid"
+        if server in ("s.whatsapp.net", "c.us") and own_phone:
+            if normalize_phone_number(user) == own_phone:
+                return True, f"{field_name}:phone"
+        # Some Neonize protobuf versions omit the server on the sender JID.
+        # Only use the bare user value when the server is genuinely absent.
+        if not server and user in (own_lid, own_phone):
+            return True, f"{field_name}:bare"
+
+    return False, ""
+
+
 def _nested_attr(value: Any, path: tuple[str, ...]) -> Any:
     current = value
     for name in path:
