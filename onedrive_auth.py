@@ -301,8 +301,9 @@ def _alert_dead(reason: str) -> None:
         "log uploads and the OneDrive file tools.\n\n"
         "*Fix (about 2 min):*\n"
         "1. On your PC run: python scripts/get_onedrive_token.py and sign in\n"
-        "2. Put the printed value into Render → ONEDRIVE_REFRESH_TOKEN. Render redeploys by itself; the "
-        "stored encrypted copy is replaced automatically.\n\n"
+        "2. The helper saves the new token to a local file and prints its path (not the secret). Set that file's "
+        "contents as Render → ONEDRIVE_REFRESH_TOKEN. Render redeploys by itself; the stored encrypted copy "
+        "is replaced automatically. Delete the local file after updating Render.\n\n"
         f"I'll remind you every {hours}h while it is down"
         + (f" (down for {_fmt_age(now - new['first'])})" if repeat else "")
         + " and tell you when it is back."
