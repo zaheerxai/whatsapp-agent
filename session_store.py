@@ -11,6 +11,7 @@ import hashlib
 import os
 import sqlite3
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -216,8 +217,18 @@ def _is_not_found(exc: BaseException) -> bool:
 
 
 def _download_optional(bucket_api: Any, object_name: str) -> bytes | None:
+    """Download an object through a unique CDN cache key.
+
+    Supabase may keep serving a cached representation briefly after an upsert.
+    Session verification must inspect the just-written bytes, never a stale edge
+    copy, so every Storage read gets a fresh cacheNonce query parameter.
+    storage3 2.34.x exposes this through download(query_params=...).
+    """
     try:
-        data = bucket_api.download(object_name)
+        data = bucket_api.download(
+            object_name,
+            query_params={"cacheNonce": uuid.uuid4().hex},
+        )
     except Exception as exc:
         if _is_not_found(exc):
             return None

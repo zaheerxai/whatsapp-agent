@@ -38,8 +38,10 @@ class FakeBucket:
         self.fail_download: set[str] = set()
         self.uploads: list[str] = []
         self.upload_options: dict[str, dict] = {}
+        self.download_queries: list[tuple[str, dict]] = []
 
-    def download(self, name: str) -> bytes:
+    def download(self, name: str, *, query_params: dict | None = None) -> bytes:
+        self.download_queries.append((name, dict(query_params or {})))
         if name in self.fail_download:
             raise RuntimeError("storage connection unavailable")
         if name not in self.objects:
@@ -234,6 +236,23 @@ class SessionStoreTests(unittest.TestCase):
         )
         self.assertFalse(result["restored"])
         self.assertTrue(result["allow_new_session"])
+
+    def test_downloads_use_unique_cache_nonce(self):
+        current = self.db("cache-nonce.db")
+        self.storage.bucket.objects["whatsapp_session.db"] = self.bytes_of(current)
+
+        first = S._download_optional(self.storage.bucket, "whatsapp_session.db")
+        second = S._download_optional(self.storage.bucket, "whatsapp_session.db")
+
+        self.assertEqual(first, self.bytes_of(current))
+        self.assertEqual(second, self.bytes_of(current))
+        self.assertEqual(len(self.storage.bucket.download_queries), 2)
+        nonces = [
+            query.get("cacheNonce")
+            for _, query in self.storage.bucket.download_queries
+        ]
+        self.assertTrue(all(nonces))
+        self.assertEqual(len(set(nonces)), 2)
 
     def test_backup_rotates_previous_and_verifies_primary_readback(self):
         old = self.db("old.db")
