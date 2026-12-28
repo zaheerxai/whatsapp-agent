@@ -34,6 +34,7 @@ SIDE_MODELS = [
     for m in (os.getenv("SIDE_LLM_MODELS") or "openai/gpt-oss-20b,qwen/qwen3.6-27b").split(",")
     if m.strip()
 ]
+SIDE_REQUEST_TIMEOUT_S = max(1.0, float(os.getenv("SIDE_LLM_TIMEOUT_S", "15")))
 
 _lock = threading.Lock()
 _avail_cache: Dict[int, tuple] = {}   # id(client) -> (set[str] | None, expires)
@@ -123,7 +124,7 @@ def json_chat(
     gemini_client=None,
     gemini_model: Optional[str] = None,
     max_tokens: int = 500,
-    timeout: float = 25.0,
+    timeout: float = SIDE_REQUEST_TIMEOUT_S,
     validator: Optional[Callable[[Dict[str, Any]], bool]] = None,
     tag: str = "llm_json",
 ) -> Optional[Dict[str, Any]]:

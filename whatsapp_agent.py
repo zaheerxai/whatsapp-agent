@@ -3756,10 +3756,14 @@ def _chat_has_recent_url(chat_id) -> bool:
 def _transcribe_audio_msg(msg_obj, chat_id, need_flags: bool = False):
     """Download + understand one audio message. Never raises."""
     tmp_path = None
+    started = time.monotonic()
+    download_ms = 0
     try:
         with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
             tmp_path = tmp.name
+        download_started = time.monotonic()
         client.download_any(msg_obj, path=tmp_path)
+        download_ms = int((time.monotonic() - download_started) * 1000)
         vr = voice_pipeline.understand_voice(
             tmp_path,
             groq_client=client_ai,
@@ -3771,10 +3775,11 @@ def _transcribe_audio_msg(msg_obj, chat_id, need_flags: bool = False):
         )
         log.info(
             "VOICE_UNDERSTOOD raw=%r text=%r lang=%s addressed=%s link_ref=%s unclear=%s "
-            "norm=%s whisper=%s dur=%.1fs err=%r",
+            "norm=%s whisper=%s download_ms=%d pipeline_ms=%d audio_duration_s=%.1f err=%r",
             vr.raw[:300], vr.text[:300], vr.language, vr.addressed_to_bot,
             vr.references_previous_link, vr.unclear, vr.normalized_by or "-",
-            vr.whisper_model, vr.duration, vr.error,
+            vr.whisper_model, download_ms, int((time.monotonic() - started) * 1000),
+            vr.duration, vr.error,
         )
         return vr
     except Exception as e:

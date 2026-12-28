@@ -65,6 +65,9 @@ class DB:
 db = DB(); t._supabase = db
 out = t._tool_get_memory({}, {"chat_id": "A"})
 check("get_memory exposes ids", "[#1]" in out and "[#3]" in out and "[#9]" not in out, out[:80])
+_get_schema = next(s["function"]["parameters"] for s in t.TOOL_SCHEMAS if s["function"]["name"] == "get_memory")
+check("get_memory schema leaves chat id to trusted context", "chat_id" not in _get_schema.get("properties", {}))
+check("get_memory fails closed without chat context", "context is unavailable" in t._tool_get_memory({}, {}))
 res = t._tool_forget_memory({"ids": [1, 2, "#9"]}, {"chat_id": "A"})
 left = [r["id"] for r in db.rows]
 check("forget deletes only this chat's matching ids", left == [3, 9], left)

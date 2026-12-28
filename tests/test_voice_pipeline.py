@@ -171,6 +171,22 @@ r = vp.understand_voice(tmp_audio(), groq_client=groq, need_flags=True)
 user_msg = groq.chat.calls[0]["messages"][1]["content"]
 check("transcript is JSON-encoded data in user msg", json.loads(user_msg)["transcript"] == INJ)
 
+# ---------------------------------------------------------------- whisper fallback + bounded timeout budget
+old_total, old_request = vp._WHISPER_TOTAL_TIMEOUT_S, vp._WHISPER_REQUEST_TIMEOUT_S
+vp._WHISPER_TOTAL_TIMEOUT_S, vp._WHISPER_REQUEST_TIMEOUT_S = 10.0, 30.0
+audio = FakeAudio([whisper_res(EN, lang="en", segs=[seg(EN)])])
+_groq = FakeClient(audio=audio)
+vp._whisper(_groq, tmp_audio(), vp.build_whisper_prompt(), ["whisper-large-v3"])
+check("Whisper HTTP timeout capped by total budget", 0 < audio.calls[0]["timeout"] <= 10.0, audio.calls[0]["timeout"])
+vp._WHISPER_TOTAL_TIMEOUT_S = 0.0
+audio = FakeAudio([whisper_res(EN, lang="en", segs=[seg(EN)])])
+try:
+    vp._whisper(FakeClient(audio=audio), tmp_audio(), vp.build_whisper_prompt(), ["whisper-large-v3"])
+    check("expired Whisper deadline prevents request", len(audio.calls) == 0)
+except TimeoutError:
+    check("expired Whisper deadline prevents request", len(audio.calls) == 0)
+vp._WHISPER_TOTAL_TIMEOUT_S, vp._WHISPER_REQUEST_TIMEOUT_S = old_total, old_request
+
 # ---------------------------------------------------------------- whisper fallback + empties
 groq = FakeClient(audio=FakeAudio([Exception("429"), whisper_res(EN, lang="en", segs=[seg(EN)])]))
 r = vp.understand_voice(tmp_audio(), groq_client=groq)

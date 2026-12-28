@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -40,6 +41,9 @@ def _env_list(name: str, default: str) -> List[str]:
 
 # Whisper: large-v3 first, turbo as fallback. Each has its own ASH bucket (7.2K s/h free).
 WHISPER_MODELS = _env_list("VOICE_WHISPER_MODELS", "whisper-large-v3,whisper-large-v3-turbo")
+# Bound the whole Whisper fallback chain, not 60 seconds per model (which could stack to 2 minutes).
+_WHISPER_TOTAL_TIMEOUT_S = max(1.0, float(os.getenv("VOICE_TOTAL_TIMEOUT_S", "50")))
+_WHISPER_REQUEST_TIMEOUT_S = max(1.0, float(os.getenv("VOICE_WHISPER_TIMEOUT_S", "35")))
 # Side LLM chain — deliberately NOT the main agent model (separate TPM buckets).
 LLM_MODELS = _env_list("VOICE_LLM_MODELS", "") or list(llm_json.SIDE_MODELS)
 ALWAYS_NORMALIZE = (os.getenv("VOICE_ALWAYS_NORMALIZE") or "0").strip().lower() in ("1", "true", "yes", "on")
@@ -114,7 +118,14 @@ def build_whisper_prompt(known_names: Sequence[str] = ()) -> str:
 
 def _whisper(groq_client, path: str, prompt: str, models: Sequence[str]):
     last: Optional[Exception] = None
+    deadline = time.monotonic() + _WHISPER_TOTAL_TIMEOUT_S
     for model in models:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            log.warning("whisper fallback stopped: total deadline %.1fs exhausted", _WHISPER_TOTAL_TIMEOUT_S)
+            break
+        request_timeout = min(_WHISPER_REQUEST_TIMEOUT_S, remaining)
+        request_started = time.monotonic()
         try:
             with open(path, "rb") as f:
                 res = groq_client.audio.transcriptions.create(
@@ -123,13 +134,17 @@ def _whisper(groq_client, path: str, prompt: str, models: Sequence[str]):
                     prompt=prompt,
                     response_format="verbose_json",
                     temperature=0,
-                    timeout=60,
+                    timeout=request_timeout,
                 )
+            log.info("WHISPER_OK model=%s request_ms=%d audio_duration_s=%.1f",
+                     model, int((time.monotonic() - request_started) * 1000),
+                     float(_g(res, "duration", 0.0) or 0.0))
             return res, model
         except Exception as e:
             last = e
-            log.warning("whisper %s failed: %s", model, str(e)[:160])
-    raise last or RuntimeError("no whisper model configured")
+            log.warning("whisper %s failed after %dms: %s", model,
+                        int((time.monotonic() - request_started) * 1000), str(e)[:160])
+    raise last or TimeoutError("whisper total deadline exceeded")
 
 
 def _kept_segments(res: Any) -> List[str]:

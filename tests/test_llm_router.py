@@ -215,7 +215,7 @@ gem = FakeClient([HTTPErr(503), resp("never")])
 try:
     grun(gem); check("deadline stops ladder", False)
 except Exception:
-    check("deadline stops ladder", len(gem.calls) == 1, len(gem.calls))
+    check("deadline stops ladder before an HTTP call", len(gem.calls) == 0, len(gem.calls))
 R._GEMINI_DEADLINE_S = old
 
 # 16) SDK retries are disabled for Gemini calls (no nested retry storm)
@@ -236,6 +236,29 @@ check("env ladder dedup/order", R._gemini_models("g-a", None) == ["g-a", "g-b", 
 del os.environ["GEMINI_FALLBACK_MODELS"]
 check("built-in ladder", R._gemini_models("gemini-3.6-flash", None)[0] == "gemini-3.6-flash"
       and "gemini-3.8-flash" in R._gemini_models("gemini-3.6-flash", None))
+
+# 18) HTTP requests have real timeouts; Gemini request timeout is capped by its total deadline
+R.reset_state()
+old_timeout, old_deadline = R._PROVIDER_REQUEST_TIMEOUT_S, R._GEMINI_DEADLINE_S
+R._PROVIDER_REQUEST_TIMEOUT_S, R._GEMINI_DEADLINE_S = 15.0, 3.0
+gem = FakeClient([resp("bounded")])
+msg, _, _ = grun(gem, fallbacks=())
+check("Gemini HTTP timeout is capped by remaining deadline",
+      0 < gem.calls[0].get("timeout", 0) <= 3.0, gem.calls[0].get("timeout"))
+R._GEMINI_DEADLINE_S = 0.0
+gem = FakeClient([resp("must-not-run")])
+try:
+    grun(gem, fallbacks=())
+    check("zero Gemini deadline prevents HTTP request", len(gem.calls) == 0, len(gem.calls))
+except Exception:
+    check("zero Gemini deadline prevents HTTP request", len(gem.calls) == 0, len(gem.calls))
+R._GEMINI_DEADLINE_S = old_deadline
+R._TPM_SAFETY = 0.92
+R._PROVIDER_REQUEST_TIMEOUT_S = 8.0
+g = FakeClient([resp("groq-bounded")])
+run(g, FakeClient([]))
+check("Groq request timeout is explicit", g.calls[0].get("timeout") == 8.0, g.calls[0].get("timeout"))
+R._PROVIDER_REQUEST_TIMEOUT_S = old_timeout
 R._TPM_SAFETY = 0.92
 R.time.sleep = orig_sleep
 

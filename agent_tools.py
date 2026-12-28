@@ -340,18 +340,14 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "get_memory",
             "description": (
-                "Retrieve permanent notes/rules saved for this chat (standing instructions, "
-                "preferences, facts about people)."
+                "Retrieve permanent notes/rules saved for the current chat (standing instructions, "
+                "preferences, facts about people). The chat is supplied automatically; do not pass chat_id."
             ),
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "chat_id": {
-                        "type": "string",
-                        "description": "Chat ID (usually already known from context)",
-                    },
-                },
+                "properties": {},
                 "required": [],
+                "additionalProperties": False,
             },
         },
     },
@@ -1327,7 +1323,9 @@ def _tool_get_weather(args: dict, ctx: dict) -> str:
 
 
 def _tool_get_memory(args: dict, ctx: dict) -> str:
-    chat_id = args.get("chat_id") or ctx["chat_id"]
+    chat_id = (ctx or {}).get("chat_id")
+    if not chat_id:
+        return "Current chat context is unavailable; I cannot safely retrieve chat-scoped memory."
     try:  # ids let the model pick exactly which note to forget_memory
         rows = _supabase.table("group_memory").select("id, note").eq("chat_id", chat_id).order("id").execute().data or []
     except Exception:

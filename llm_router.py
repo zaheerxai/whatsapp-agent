@@ -71,6 +71,8 @@ _MAX_CONTINUATIONS = 2
 # Gemini model ladder (capacity is per model). Override with GEMINI_FALLBACK_MODELS=a,b,c
 _DEFAULT_GEMINI_FALLBACKS = "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite"
 _GEMINI_DEADLINE_S = float(os.getenv("LLM_GEMINI_DEADLINE_S", "25"))
+# A deadline checked between models is not enough: each in-flight HTTP call must also be bounded.
+_PROVIDER_REQUEST_TIMEOUT_S = max(1.0, float(os.getenv("LLM_REQUEST_TIMEOUT_S", "15")))
 _GEMINI_COOLDOWN_S = float(os.getenv("LLM_GEMINI_COOLDOWN_S", "30"))
 _RETIRED_COOLDOWN_S = 3600.0
 _BACKOFF_BASE_S = 0.8
@@ -430,7 +432,8 @@ def complete(
             if prev_gem:
                 log.info("LLM_FALLBACK from=%s to=%s", prev_gem, model)
             prev_gem = model
-            client = _no_sdk_retry(client)
+        # The router owns retries/failover. Disable nested SDK retries for both providers.
+        client = _no_sdk_retry(client)
         gem_tools = (kind == "gemini" and bool(work_tools) and _GEMINI_TOOLS
                      and _gem_tools_bad.get(model, 0.0) <= time.time())
         flat = (kind == "gemini" and not gem_tools) or (model != groq_model and not work_tools)
@@ -449,6 +452,14 @@ def complete(
                     msgs = strip_provider_extras(cand_msgs)  # Groq: no Gemini-only fields
                 kw = _build_kwargs(kind, model, msgs, work_tools if (kind != "gemini" or gem_tools) else None,
                                    temperature, max_tokens)
+                request_timeout = _PROVIDER_REQUEST_TIMEOUT_S
+                if kind == "gemini":
+                    remaining = (gem_deadline or time.time()) - time.time()
+                    if remaining <= 0.05:
+                        log.warning("LLM_SKIP model=%s reason=deadline-before-request", model)
+                        break
+                    request_timeout = min(request_timeout, remaining)
+                kw["timeout"] = max(0.1, request_timeout)
                 if drop_reasoning:
                     kw.pop("extra_body", None)
                 t0 = time.time()
